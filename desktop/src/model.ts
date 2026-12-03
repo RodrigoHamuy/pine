@@ -14,12 +14,13 @@ import { addPrinted, baseName, childKind, errText, eventBody, isGoalRound, learn
 import { runnable } from "./runnable.ts";
 import { type QuoteSource, type SentQuote, withQuotes } from "../../src/quotes.ts";
 import { silent } from "../../src/silent.ts";
+import { type Arrangement, moveBlock, type OrderItem, sameItem } from "../../src/conversation-order.ts";
 import type { Bookmark, NewBookmark } from "../../src/bookmarks.ts";
 import { computerWord, deviceWord, homeScreenKeeps, httpService, isPaired, machineName, machinesView, pairingEnded, readPairLink, type MachinesViewName, type NearbyComputer, type PairLink } from "./machines.ts";
 import { applyLook, cleanLook, type ThemeEntry } from "./theme.ts";
 import * as dock from "./dock.ts";
 import { STANDING_WEIGHT, type Standing } from "./standing.ts";
-import { activity, activityFirst, type AgentBody, agentBody, agentOrder, compareBy, DEFAULT_SORT, defaultGroupBy, isSort, type Sort, conversationKey, isPinned, type AutomationLists, type AutomationSection, automationSections, type ConversationSection, conversationSections, dayOf, worktreeKey, DEFAULT_LENS, LENSES, type Entry, FILTERS, type Filter, type FolderView, folderView, freshLensViews, GROUP_BY, type GroupBy, groupByOf, inScope, isLens, type Lens, type LensView, mostStanding, passes, projectKey, toggledIn, WOKE_SHOWN, wokeTargets, woken } from "./lenses.ts";
+import { activity, activityFirst, type AgentBody, agentBody, shownOrder, agentOrder, compareBy, DEFAULT_SORT, defaultGroupBy, isSort, type Sort, conversationKey, isPinned, type AutomationLists, type AutomationSection, automationSections, type ConversationSection, conversationSections, dayOf, worktreeKey, DEFAULT_LENS, LENSES, type Entry, FILTERS, type Filter, type FolderView, folderView, freshLensViews, GROUP_BY, type GroupBy, groupByOf, inScope, isLens, type Lens, type LensView, mostStanding, passes, projectKey, toggledIn, WOKE_SHOWN, wokeTargets, woken } from "./lenses.ts";
 
 /** The reasoning levels, each with what it means for the answer. */
 export const REASONING_ABOUT: Record<string, string> = { off: "answers at once", minimal: "a moment of thought", low: "thinks briefly", medium: "thinks it through", high: "thinks long", xhigh: "thinks very long", max: "as long as the model can" };
@@ -421,8 +422,8 @@ function storedLensViews(kept: SideView | undefined): Record<Lens, LensView> {
 	for (const lens of LENSES) {
 		const group = kept?.grouped?.[lens];
 		const filters = (kept?.filtered?.[lens] ?? []).filter((f): f is Filter => (FILTERS[lens] as readonly string[]).includes(f));
-		const [by, way] = (kept?.sorted?.[lens] ?? "").split(":");
-		const sort = { by, up: way === "up" };
+		const [by, way, then] = (kept?.sorted?.[lens] ?? "").split(":");
+		const sort = { by, up: way === "up", ...(by === "custom" && then ? { then } : {}) };
 		views[lens] = { ...((GROUP_BY[lens] as readonly unknown[]).includes(group) ? { group: group as GroupBy } : {}), ...(isSort(sort) ? { sort } : {}), filters };
 	}
 	return views;
@@ -1671,12 +1672,16 @@ export class Store extends Model {
 
 	/** The order of the Agents lens's list: one for every grouping, the last used first until the owner chooses. */
 	sort(): Sort {
-		return this.lensViews.all.sort ?? DEFAULT_SORT;
+		const sort = this.lensViews.all.sort ?? DEFAULT_SORT;
+		return sort.by === "custom" && this.groupBy("all") !== "agent" ? { by: sort.then ?? "last", up: sort.up } : sort;
 	}
 
 	/** The owner's order for the list: what it is by, which way, or both. */
 	setSort(to: Partial<Sort>): void {
-		this.patchLens("all", { sort: { ...this.sort(), ...to } });
+		const now = this.lensViews.all.sort ?? DEFAULT_SORT;
+		const by = to.by ?? now.by;
+		const then = by !== "custom" ? undefined : now.by === "custom" ? now.then : now.by;
+		this.patchLens("all", { sort: { by, up: to.up ?? now.up, ...(then ? { then } : {}) } });
 	}
 
 	/** The list as a window first shows it: grouped and ordered by default, no filter. The agents shown stay. */
@@ -1687,7 +1692,7 @@ export class Store extends Model {
 	/** Whether a lens's list is grouped, ordered and filtered as a window first shows it. */
 	viewAtDefault(lens: Lens = this.lens): boolean {
 		const view = this.lensViews[lens];
-		const sort = view.sort ?? DEFAULT_SORT;
+		const sort = lens === "all" ? this.sort() : (view.sort ?? DEFAULT_SORT);
 		return this.groupBy(lens) === defaultGroupBy(lens) && view.filters.length === 0 && sort.by === DEFAULT_SORT.by && sort.up === DEFAULT_SORT.up;
 	}
 
@@ -1700,7 +1705,7 @@ export class Store extends Model {
 	private sideView(): SideView {
 		const grouped = Object.fromEntries(LENSES.flatMap((lens) => (this.lensViews[lens].group ? [[lens, this.lensViews[lens].group as string]] : [])));
 		const filtered = Object.fromEntries(LENSES.flatMap((lens) => (this.lensViews[lens].filters.length ? [[lens, [...this.lensViews[lens].filters]]] : [])));
-		const sorted = Object.fromEntries(LENSES.flatMap((lens) => { const sort = this.lensViews[lens].sort; return sort ? [[lens, `${sort.by}:${sort.up ? "up" : "down"}`]] : []; }));
+		const sorted = Object.fromEntries(LENSES.flatMap((lens) => { const sort = this.lensViews[lens].sort; return sort ? [[lens, `${sort.by}:${sort.up ? "up" : "down"}${sort.by === "custom" && sort.then ? `:${sort.then}` : ""}`]] : []; }));
 		return { ...(Object.keys(grouped).length ? { grouped } : {}), ...(Object.keys(sorted).length ? { sorted } : {}), ...(Object.keys(filtered).length ? { filtered } : {}), ...(this.scope.length ? { shown: [...this.scope] } : {}) };
 	}
 
@@ -1841,6 +1846,60 @@ export class Store extends Model {
 		const rows = this.agentRows(id);
 		const filtered = this.lensViews.all.filters.length > 0;
 		return agentBody(rows, this.groups.get(id) ?? { order: "recent", groups: [] }, (session) => this.titleOf(id, session), filtered ? (c) => this.passesFilters("all", id, c) : undefined, this.sort());
+	}
+
+	orderAfter(agent: string, what: OrderItem[], into: string | null, before: OrderItem | null): Arrangement | undefined {
+		const shown = shownOrder(this.agentBody(agent));
+		const pinned = new Set(this.agentRows(agent).filter((c) => c.pinned).map((c) => c.session));
+		try {
+			const next = moveBlock(shown, what, into, before, (s) => pinned.has(s));
+			return JSON.stringify(next) === JSON.stringify(shown) ? undefined : next;
+		} catch {
+			return undefined;
+		}
+	}
+
+	async reorder(agent: string, what: OrderItem[], into: string | null, before: OrderItem | null): Promise<void> {
+		const next = this.orderAfter(agent, what, into, before);
+		if (!next) return;
+		const shown = shownOrder(this.agentBody(agent));
+		const g = this.groups.get(agent) ?? { order: "recent", groups: [] };
+		const seeded = this.sort().by !== "custom" || g.order !== "manual";
+		const sessions = what.flatMap((x) => ("session" in x ? [x.session] : []));
+		const list = this.conversations.get(agent);
+		const rows = this.agentRows(agent);
+		const rootOf = (c: Conversation) => {
+			let at = c;
+			for (let i = 0; i < 50 && at.branch && at.branch.from !== at.session; i++) at = rows.find((x) => x.session === at.branch?.from) ?? at;
+			return at.session;
+		};
+		const moved = new Set(rows.filter((c) => sessions.includes(rootOf(c))).map((c) => c.session));
+		this.groups.set(agent, { ...g, order: "manual", layout: next.layout, groups: g.groups.map((x) => ({ ...x, sessions: next.within[x.name] ?? [] })) });
+		if (list && moved.size) this.conversations.set(agent, list.map((c) => (moved.has(c.session) ? { ...c, group: into ?? undefined } : c)));
+		for (const s of moved) {
+			if (into) this.placed.set(`${agent}:${s}`, into);
+			else this.placed.delete(`${agent}:${s}`);
+		}
+		if (this.sort().by !== "custom") this.setSort({ by: "custom" });
+		this.touch();
+		const answer = await this.attempt(() => api.moveInOrder(agent, { ...(sessions.length ? { sessions } : { group: (what[0] as { group: string }).group }), into, before, ...(seeded ? { seed: shown } : {}) }));
+		if (answer) this.groups.set(agent, answer);
+		await this.refreshConversations(agent);
+	}
+
+	stepOf(agent: string, item: OrderItem, list: string | null, by: -1 | 1): { before: OrderItem | null } | undefined {
+		const shown = shownOrder(this.agentBody(agent));
+		const items: OrderItem[] = list === null ? shown.layout : (shown.within[list] ?? []).map((session) => ({ session }));
+		const at = items.findIndex((x) => sameItem(x, item));
+		if (at < 0) return undefined;
+		const before = by < 0 ? items[at - 1] : at + 1 < items.length ? (items[at + 2] ?? null) : undefined;
+		if (before === undefined) return undefined;
+		return this.orderAfter(agent, [item], list, before) ? { before } : undefined;
+	}
+
+	async step(agent: string, item: OrderItem, list: string | null, by: -1 | 1): Promise<void> {
+		const step = this.stepOf(agent, item, list, by);
+		if (step) await this.reorder(agent, [item], list, step.before);
 	}
 
 	/** The Agents lens's sections for the scope and its filters, by agent, by time or in one list (by folder: `folderView`). */
@@ -3409,12 +3468,10 @@ export class Store extends Model {
 		await this.refreshConversations(agent);
 	}
 
-	/** Remove a group and every conversation in it, after the owner's yes; the main conversation stays. */
+	/** Remove a group and every conversation in it, after the owner's yes. */
 	async removeGroup(agent: string, name: string): Promise<void> {
-		const inIt = (this.conversations.get(agent) ?? []).filter((c) => c.group === name && !c.session.endsWith("~u"));
-		const goes = inIt.filter((c) => c.session !== "main").map((c) => this.titleOf(agent, c.session));
-		const stays = inIt.some((c) => c.session === "main");
-		const about = goes.length ? `${goes.join(", ")}: the messages and anything set up only for ${goes.length === 1 ? "this conversation" : "these conversations"} are deleted. This cannot be undone.${stays ? ` The main conversation stays, under ${agent}.` : ""}` : stays ? `The group has no conversation to remove. The main conversation stays, under ${agent}.` : "The group has no conversations.";
+		const goes = (this.conversations.get(agent) ?? []).filter((c) => c.group === name && !c.session.endsWith("~u") && c.session !== "main").map((c) => this.titleOf(agent, c.session));
+		const about = goes.length ? `${goes.join(", ")}: the messages and anything set up only for ${goes.length === 1 ? "this conversation" : "these conversations"} are deleted. This cannot be undone.` : "The group has no conversations.";
 		const sure = await this.pick({ title: goes.length ? `Remove the group ${name} and the ${plural(goes.length, "conversation")} in it permanently?` : `Remove the group ${name}?`, items: [{ value: "yes", label: goes.length ? "Remove permanently" : "Remove the group", about, tone: goes.length ? "bad" : undefined }, { value: "no", label: "Cancel" }] });
 		if (sure !== "yes") return;
 		const gone = await this.attempt(() => api.removeGroup(agent, name));

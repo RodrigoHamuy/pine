@@ -3,6 +3,7 @@ import { bridge, MEDIA_BASE } from "./bridge.ts";
 import type { ThemeEntry } from "./theme.ts";
 import type { SentQuote } from "../../src/quotes.ts";
 import type { Bookmark, NewBookmark } from "../../src/bookmarks.ts";
+import type { Arrangement, OrderItem } from "../../src/conversation-order.ts";
 
 export class ApiError extends Error {
 	status: number;
@@ -137,17 +138,17 @@ export interface Conversation {
 	group?: string;
 }
 
-/** An agent's groups of conversations, empty ones too, and how its list is sorted. */
+/** An agent's groups of conversations, empty ones too, how its list is sorted, and its own order (`layout`, each group's `sessions`). */
 export interface GroupList {
-	order: "recent" | "name";
-	groups: Array<{ name: string; conversations: number }>;
+	order: "recent" | "name" | "manual";
+	groups: Array<{ name: string; conversations: number; sessions?: string[] }>;
+	layout?: OrderItem[];
 }
 
-/** What removing a group took with it: its conversations (the main one stays) and what was set up for them. */
+/** What removing a group took with it: its conversations and what was set up for them. */
 export interface GroupRemoved {
 	group: string;
 	removed: string[];
-	kept: string[];
 	unsubscribed: string[];
 	sources: string[];
 	servers: string[];
@@ -689,6 +690,7 @@ export const api = {
 	addGroup: (agent: string, name: string) => post<{ group: string }>(`${a(agent)}/groups`, { action: "add", name }),
 	renameGroup: (agent: string, name: string, to: string) => post<{ group: string }>(`${a(agent)}/groups`, { action: "rename", name, to }),
 	removeGroup: (agent: string, name: string) => post<GroupRemoved>(`${a(agent)}/groups`, { action: "remove", name }),
+	moveInOrder: (agent: string, move: { sessions?: string[]; group?: string; into: string | null; before: OrderItem | null; seed?: Arrangement }) => post<GroupList>(`${a(agent)}/groups`, { action: "move", ...move }),
 	/** Hands a conversation to another agent: a copy for that agent, and the original removed. Not an agent's own one. */
 	moveSession: (agent: string, session: string, to: string) => post<{ agent: string; session: string; tasks: number; outside?: string; unsubscribed: string[]; sources: string[]; servers: string[] }>(`${a(agent)}/move`, { session, to }),
 	closeSession: (agent: string, session: string) => post<{ unsubscribed: string[] }>(`${a(agent)}/close`, { session }),

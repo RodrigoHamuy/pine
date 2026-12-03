@@ -54,8 +54,8 @@ test("a group is made empty, with the name the owner types", async (t) => {
 	await none;
 	assert.deepEqual(names(p), []);
 	await makeGroup(p, "Okapi");
-	assert.deepEqual(p.store.groups.get("scout")?.groups, [{ name: "Okapi", conversations: 0 }]);
-	assert.deepEqual(((await p.call("GET", "/agents/scout/groups")) as { groups: unknown[] }).groups, [{ name: "Okapi", conversations: 0 }]);
+	assert.deepEqual(p.store.groups.get("scout")?.groups, [{ name: "Okapi", conversations: 0, sessions: [] }]);
+	assert.deepEqual(((await p.call("GET", "/agents/scout/groups")) as { groups: unknown[] }).groups, [{ name: "Okapi", conversations: 0, sessions: [] }]);
 	// The groups are an agent's own.
 	assert.deepEqual((p.store.groups.get("main")?.groups ?? []).map((g) => g.name), []);
 });

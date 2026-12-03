@@ -273,19 +273,18 @@ good**, with what was set up for each, and nothing while one of them works.
 
 ### The order of the list
 
-Lists sort by last use until you drag in the Pine app, then keep your own order (Sort by Custom); the
-control API's `order` action also sorts by name, or brings a saved order back. In the side bar
-(grouped by Agent), drag a conversation or a group's row between others: a mark shows
-where it lands, and below the last item is the end of the list. Dropped on the middle of a group's
-row, a conversation goes to the top of that group. On a touch screen, hold a row a moment, then
-drag; while a filter is on, nothing is dragged.
+Lists sort by last use or by name until you put them in your own order: in the Pine app, drag a
+conversation or a group between others, or use Move Up and Move Down (the side bar grouped by Agent,
+no filter on), and the list sorts by Custom ([desktop.md](desktop.md)). The control API's `order`
+action sorts by name or last use too, or brings a saved order back.
+
 Sorted by last use or name, main comes first, then the groups (by the newest activity in them,
 branches included, or by name), then the conversations in no group. In your own order, groups and
 conversations in no group are mixed as you put them, and each group's conversations are in the order
-you gave them. A drag while the list is sorted starts from the order shown and replaces the one you
-had saved. A new conversation goes at the
-top of its list, a new group at the very top. In every list pinned conversations stay above
-the others; a pinned one moves among the pinned, the others among the others.
+you gave them. A drag or a move while the list is sorted starts from the order shown and replaces the
+one you had saved. A new conversation goes at the top of its list, a new group at the very top. In
+every list pinned conversations stay above the others; a pinned one moves among the pinned, the
+others among the others.
 
 ## Branching a conversation
 

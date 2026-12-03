@@ -5,6 +5,7 @@ import {
 	activity,
 	activityFirst,
 	agentBody,
+	type AgentBody,
 	agentOrder,
 	automationKey,
 	automationSections,
@@ -131,19 +132,22 @@ test("a section or a group shows what its rows call for when folded, and when op
 	assert.deepEqual(keys(projectEntries(list[0])), ["main:root", "scout:wt"], "a project's entries include its worktrees'");
 });
 
+const groupsOf = (b: AgentBody) => b.items.flatMap((i) => (i.kind === "group" ? [i] : []));
+const restOf = (b: AgentBody) => b.items.flatMap((i) => (i.kind === "thread" ? i.rows : []));
+
 test("an agent's body is its own conversation with its branches, its groups, then the rest; filtered, a group left empty is not drawn", () => {
 	const rows = [conv("main", 9), conv("side", 1, { branch: { from: "main" } }), conv("vat", 3, { group: "Taxes" }), conv("receipts", 5, { group: "Taxes" }), conv("later", 2, { group: "Empty" }), conv("loose", 4)];
 	const grouping = { order: "recent" as const, groups: [{ name: "Taxes", conversations: 2 }, { name: "Spare", conversations: 0 }, { name: "Empty", conversations: 1 }] };
 	const body = agentBody(rows, grouping, (s) => s);
 	assert.deepEqual(body.head.map((r) => [r.c.session, r.depth]), [["main", 0], ["side", 1]]);
-	assert.deepEqual(body.groups.map((g) => [g.name, sessions(g.rows)]), [["Empty", ["later"]], ["Taxes", ["vat", "receipts"]], ["Spare", []]]);
-	assert.deepEqual(sessions(body.rest), ["loose"]);
+	assert.deepEqual(groupsOf(body).map((g) => [g.name, sessions(g.rows)]), [["Empty", ["later"]], ["Taxes", ["vat", "receipts"]], ["Spare", []]]);
+	assert.deepEqual(sessions(restOf(body)), ["loose"]);
 	const pinnedOnly = agentBody(rows.map((c) => (c.session === "vat" ? { ...c, pinned: true } : c)), grouping, (s) => s, (c) => c.pinned);
-	assert.deepEqual(pinnedOnly.groups.map((g) => g.name), ["Taxes"]);
-	assert.deepEqual([pinnedOnly.head, pinnedOnly.rest], [[], []]);
+	assert.deepEqual(groupsOf(pinnedOnly).map((g) => g.name), ["Taxes"]);
+	assert.deepEqual([pinnedOnly.head, restOf(pinnedOnly)], [[], []]);
 	assert.equal(isEmptyBody(agentBody(rows, grouping, (s) => s, () => false)), true);
 	// Sorted by name: groups and conversations by their names.
-	assert.deepEqual(agentBody(rows, { ...grouping, order: "name" }, (s) => s).groups.map((g) => g.name), ["Empty", "Spare", "Taxes"]);
+	assert.deepEqual(groupsOf(agentBody(rows, { ...grouping, order: "name" }, (s) => s)).map((g) => g.name), ["Empty", "Spare", "Taxes"]);
 });
 
 test("the list has one order, by last use or by name and either way, for an agent's conversations and groups, a flat list, and folders", () => {
@@ -151,7 +155,7 @@ test("the list has one order, by last use or by name and either way, for an agen
 	const grouping = { order: "recent" as const, groups: [{ name: "Zoo", conversations: 1 }, { name: "Ant", conversations: 1 }] };
 	const shape = (sort: { by: "last" | "name"; up: boolean }) => {
 		const body = agentBody(rows, grouping, (s) => s, undefined, sort);
-		return [sessions(body.head), body.groups.map((g) => g.name), sessions(body.rest)];
+		return [sessions(body.head), groupsOf(body).map((g) => g.name), sessions(restOf(body))];
 	};
 	// An agent's own conversation stays first whatever the order.
 	assert.deepEqual(shape({ by: "last", up: false }), [["main"], ["Ant", "Zoo"], ["beta", "alpha"]]);

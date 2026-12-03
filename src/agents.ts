@@ -61,7 +61,7 @@ import { maybeSilent, silent } from "./silent.ts";
 import { classify, LOOK_TOOLS, pineOwn, pineOwnRefusal, PLAN_REFUSAL, SETUP_TOOLS, ROUTERS } from "./actions.ts";
 import { type Quota, Quotas } from "./quota.ts";
 import { Type } from "typebox";
-import { type Arrangement, arrange, moveIn, type OrderItem, type OrderRoot, sortedOrder, without } from "./conversation-order.ts";
+import { type Arrangement, arrange, moveBlock, type OrderItem, type OrderRoot, sameItem, sortedOrder, without } from "./conversation-order.ts";
 import type { AskedQuestion, ContextUse, ImageRef, PineEvent, ReplyTarget, Task, TaskKind, TaskResult, TaskStatus, Todo, TranscriptEntry, Trust } from "./types.ts";
 import { callTiming, cleanName, errText, expandHome, type Logger, hashedKey, onPath, programName, safeName, since, sleep, speedOf, speedText, truncate } from "./util.ts";
 
@@ -2165,27 +2165,29 @@ export class AgentManager {
 		return moved;
 	}
 
-	moveItem(agentId: string, o: { session?: unknown; group?: unknown; into?: unknown; before?: unknown; seed?: unknown }): ReturnType<AgentManager["groupList"]> {
+	moveItem(agentId: string, o: { session?: unknown; sessions?: unknown; group?: unknown; into?: unknown; before?: unknown; seed?: unknown }): ReturnType<AgentManager["groupList"]> {
 		if (!this.cfg.agents[agentId]) throw new Error(`unknown agent "${agentId}"`);
 		const g = this.groups(agentId);
 		const { roots, fromOf, known } = this.orderRoots(agentId, g.names);
-		const hasSession = typeof o.session === "string" && o.session.trim() !== "";
+		const listed = Array.isArray(o.sessions) ? o.sessions.filter((s): s is string => typeof s === "string" && s.trim() !== "") : [];
+		const hasSession = (typeof o.session === "string" && o.session.trim() !== "") || listed.length > 0;
 		const hasGroup = typeof o.group === "string" && o.group.trim() !== "";
-		if (hasSession === hasGroup) throw new Error("session: the conversation to move, or group: the group to move (one of them)");
-		const what: OrderItem = hasGroup ? { group: this.groupNamed(agentId, o.group) } : { session: this.rootKey(agentId, String(o.session), known, fromOf) };
+		if (hasSession === hasGroup) throw new Error("session (or sessions, several in the order they are to stand): the conversations to move, or group: the group to move (one of them)");
+		const items: OrderItem[] = hasGroup ? [{ group: this.groupNamed(agentId, o.group) }] : [...new Set((listed.length ? listed : [String(o.session)]).map((s) => this.rootKey(agentId, s, known, fromOf)))].map((session) => ({ session }));
 		const into = typeof o.into === "string" && o.into.trim() ? this.groupNamed(agentId, o.into) : null;
 		if (hasGroup && into !== null) throw new Error("a group is not put into a group: groups are one level deep");
 		const b = o.before as { session?: unknown; group?: unknown } | null | undefined;
 		const before: OrderItem | null = !b ? null : typeof b.group === "string" ? { group: this.groupNamed(agentId, b.group) } : typeof b.session === "string" ? { session: sessionKey(b.session.trim()) } : null;
 		if (b && !before) throw new Error('before: { "session": name } or { "group": name }, or null for the end of the list');
 		if (before && "session" in before && before.session === "main") throw new Error("nothing goes above the main conversation: it stays at the top of the list");
+		if (before && items.some((x) => sameItem(x, before))) throw new Error("before: the conversation or group to go before is one of those moved; name the one after them");
 		const seed = o.seed && typeof o.seed === "object" ? (o.seed as { layout?: unknown; within?: unknown }) : undefined;
-		const base = g.order === "manual" ? g : (seed ?? sortedOrder(roots, g.names, g.order));
+		const base = seed ?? (g.order === "manual" ? g : sortedOrder(roots, g.names, g.order));
 		const pinned = new Set(roots.filter((r) => r.pinned).map((r) => r.session));
-		const order = moveIn(arrange(base, roots, g.names), what, into, before, (s) => pinned.has(s));
-		if ("session" in what && (this.groupOf(agentId, what.session) ?? null) !== into) for (const s of this.family(what.session, fromOf)) this.kv.set(`group:${agentId}:${s}`, into);
+		const order = moveBlock(arrange(base, roots, g.names), items, into, before, (s) => pinned.has(s));
+		for (const what of items) if ("session" in what && (this.groupOf(agentId, what.session) ?? null) !== into) for (const s of this.family(what.session, fromOf)) this.kv.set(`group:${agentId}:${s}`, into);
 		this.saveGroups(agentId, { ...g, order: "manual", ...order });
-		this.conversationChanged("group", agentId, "session" in what ? what.session : "");
+		this.conversationChanged("group", agentId, "session" in items[0] ? items[0].session : "");
 		return this.groupList(agentId);
 	}
 

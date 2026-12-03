@@ -7,7 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { sandboxAvailable } from "../../../src/security.ts";
 import { mockMsg } from "../../../test/support/harness.ts";
-import { projectKey, projects, worktreeKey } from "../../src/lenses.ts";
+import { bodyRows, projectKey, projects, worktreeKey } from "../../src/lenses.ts";
 import { openPage } from "../support/page.ts";
 
 const SCOUT = { agent: { description: "Looks things up on the web" } };
@@ -253,7 +253,7 @@ test("Conversations lists the agents in scope, by agent with each one's own list
 	p.store.setGroupBy("agent");
 	assert.deepEqual(p.store.conversationSections().map((s) => s.key), ["agent:scout", "agent:main"], "in scope order");
 	const scout = p.store.agentBody("scout");
-	assert.deepEqual([scout.head.map((r) => r.c.session), scout.rest.map((r) => r.c.session)], [["main"], [tab.session]]);
+	assert.deepEqual([scout.head.map((r) => r.c.session), scout.items.flatMap((i) => i.rows).map((r) => r.c.session)], [["main"], [tab.session]]);
 
 	p.store.toggleLensFilter("pinned");
 	assert.deepEqual(p.store.conversationSections(), [], "nothing is pinned");
@@ -342,7 +342,7 @@ test("an agent nothing was said to yet is never without a conversation: shown al
 	const listed = (): string[] => {
 		const view = p.store.groupBy() === "folder" ? p.store.folderView() : undefined;
 		if (view) return [...view.projects.flatMap((x) => x.entries), ...view.loose].map((e) => `${e.agent}:${e.c.session}`);
-		return p.store.conversationSections().flatMap((s) => ("agent" in s ? [...s.body.head, ...s.body.groups.flatMap((g) => g.rows), ...s.body.rest].map((r) => `${s.agent}:${r.c.session}`) : s.entries.map((e) => `${e.agent}:${e.c.session}`)));
+		return p.store.conversationSections().flatMap((s) => ("agent" in s ? bodyRows(s.body).map((r) => `${s.agent}:${r.c.session}`) : s.entries.map((e) => `${e.agent}:${e.c.session}`)));
 	};
 	for (const group of ["agent", "folder", "time", "none"] as const) {
 		p.store.setGroupBy(group);
@@ -371,7 +371,7 @@ test("what is pinned is one section above the list in every grouping, and stays 
 	const below = (): string[] => {
 		const view = p.store.groupBy() === "folder" ? p.store.folderView() : undefined;
 		if (view) return [...view.projects.flatMap((x) => x.entries), ...view.loose].map((e) => e.c.session);
-		return p.store.conversationSections().flatMap((s) => ("agent" in s ? [...s.body.head, ...s.body.groups.flatMap((g) => g.rows), ...s.body.rest].map((r) => r.c.session) : s.entries.map((e) => e.c.session)));
+		return p.store.conversationSections().flatMap((s) => ("agent" in s ? bodyRows(s.body).map((r) => r.c.session) : s.entries.map((e) => e.c.session)));
 	};
 	for (const group of ["agent", "folder", "time", "none"] as const) {
 		p.store.setGroupBy(group);

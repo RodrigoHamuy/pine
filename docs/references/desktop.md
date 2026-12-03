@@ -181,7 +181,9 @@ filters, and the order are kept with the window: after a restart the side bar is
 
 In every grouping the list starts with Pinned: the pinned conversations of the agents shown. It is
 a way to them; each is still where it belongs in the list below. Sort by (Last used or Name,
-Descending or Ascending) orders the whole list, in every grouping. The menu's button is lit while
+Descending or Ascending) orders the whole list, in every grouping. Grouped by Agent there is also
+Custom: each agent's own order, which a drag between rows sets (it has one way); an agent with none keeps
+the order shown before. The menu's button is lit while
 the list is not at its default, and counts the filters that are on. A click on a line or a title folds
 what is under it (the chevron at its start); folded, it shows the mark of what is inside (and `!`
 even when open). Folds, pins and the names you gave folders are kept with the window too.
@@ -221,7 +223,8 @@ shown alone is left out. A click opens its conversation that calls for it. As ma
 The marks of a run that ended are kept while the window is open; reloading it clears them.
 
 A conversation's right click: Open, Pin, Rename, Branch, Move to Group and Move to Agent (submenus),
-Select, Open in New Window, Remove (Start over for an agent's own). Agents made or removed elsewhere (by the main agent, `pine agent add`, the terminal UI) show up or
+Move Up and Move Down (grouped by Agent, no filter on), Select, Open in New Window, Remove (Start over for
+an agent's own). A group's has Move Up and Move Down too. Agents made or removed elsewhere (by the main agent, `pine agent add`, the terminal UI) show up or
 go within seconds.
 
 **Groups of conversations** ([agents.md](agents.md#groups-of-conversations)) show in Agents
@@ -241,7 +244,15 @@ conversations): onto a group of the same agent, onto the agent's line to take th
 group, or onto Pinned to pin them. Dropped on another agent (its line, one of its groups), they are
 handed to that agent, after one question ([agents.md](agents.md#moving-a-conversation-to-another-agent)).
 Where it can be dropped shows a ring; near the list's top or bottom the list scrolls along. An
-agent's own conversation is not dragged.
+agent's own conversation is not dragged; the pointer is a hand over what is.
+
+Grouped by Agent and with no filter on, a drag also puts things in order: over the top or bottom half
+of a row, or the top or bottom edge of a group's line, a line shows where it will land, in or out of
+a group. The bottom edge of an open group's line is the top of that group, the lower half of the
+agent's own conversation the top of the list, and the middle of a group's line still drops into it.
+A group's line dragged that way moves the group; the selection lands as one block, in the order shown.
+Pinned conversations stay above the others, and the line shows where that puts it. The list then
+sorts by Custom ([agents.md](agents.md#the-order-of-the-list)).
 
 **The tab in front.** The side bar follows it: its agent is shown (in place of the one agent
 shown), whatever holds its row is unfolded, the row is highlighted, and the list scrolls to it if

@@ -108,6 +108,15 @@ export function moveIn(a: Arrangement, what: OrderItem, into: string | null, bef
 	return { layout, within };
 }
 
+export function moveBlock(a: Arrangement, items: OrderItem[], into: string | null, before: OrderItem | null, pinned: (session: string) => boolean): Arrangement {
+	let next = before;
+	for (const what of [...items].reverse()) {
+		a = moveIn(a, what, into, next, pinned);
+		next = what;
+	}
+	return a;
+}
+
 export function without(a: { layout?: OrderItem[]; within?: Record<string, string[]> }, item: OrderItem): Arrangement {
 	const within = table();
 	for (const [n, list] of Object.entries(a.within ?? {})) within[n] = "session" in item ? list.filter((s) => s !== item.session) : [...list];
