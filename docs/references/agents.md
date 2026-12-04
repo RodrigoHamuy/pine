@@ -278,7 +278,8 @@ conversation or a group between others, or use Move Up and Move Down (the side b
 no filter on), and the list sorts by Custom ([desktop.md](desktop.md)). The control API's `order`
 action sorts by name or last use too, or brings a saved order back.
 
-Sorted by last use or name, main comes first, then the groups (by the newest activity in them,
+In every order the main conversation comes first, with its branches under it: it is not dragged, and
+nothing goes above it. Sorted by last use or name, the groups come next (by the newest activity in them,
 branches included, or by name), then the conversations in no group. In your own order, groups and
 conversations in no group are mixed as you put them, and each group's conversations are in the order
 you gave them. A drag or a move while the list is sorted starts from the order shown and replaces the

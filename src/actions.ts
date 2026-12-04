@@ -6,7 +6,7 @@
 import os from "node:os";
 import path from "node:path";
 import { reaches, verbs } from "./access.ts";
-import { isInside, ownFileOf, realish, type Roots, tilde } from "./security.ts";
+import { isGitRunPath, isInside, isInstructionPath, isOwnFile, ownFileOf, realish, type Roots, tilde } from "./security.ts";
 
 /**
  * look:     only reads. Never asked about.
@@ -20,8 +20,6 @@ import { isInside, ownFileOf, realish, type Roots, tilde } from "./security.ts";
 export type ActionClass = "look" | "local" | "reach" | "send" | "tell" | "own" | "critical" | "setup";
 
 /** Tools that only look. */
-/** Tools that carry a call out as a nested call of another tool (src/catalogue.ts). */
-export const ROUTERS = new Set<string>();
 export const LOOK_TOOLS = ["read", "grep", "find", "ls", "state_get", "sources", "read_source", "tool_search", "manual", "schedules", "mcp_servers", "skills", "models", "stop_program", "question", "todo", "agents", "settings", "routes", "find_tools", "conversations", "read_conversation", "boards", "board_read", "extensions", "storage", "workspace_files"];
 /** The tools that write on a board (src/boards.ts). */
 const BOARD_WRITES = ["board_post", "board_claim", "board_done", "board_answer"];
@@ -40,15 +38,17 @@ const PROTECTED_HOME = [
 	"Documents/PowerShell", "Documents/WindowsPowerShell", "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
 ];
 /** Parts of a path that mean the same anywhere: a repository's hooks and configuration run programs for whoever uses git there. */
-const PROTECTED_ANYWHERE = /(^|\/)\.git\/(hooks(\/|$)|config$)|(^|\/)\.husky(\/|$)/;
+const PROTECTED_ANYWHERE = /(^|\/)\.git\/(modules\/.+\/)?(hooks(\/|$)|config$)|(^|\/)\.husky(\/|$)/;
+const PROTECTED_ANYWHERE_ICASE = /(^|\/)\.git\/(modules\/.+\/)?(hooks(\/|$)|config$)|(^|\/)\.husky(\/|$)/i;
 /** The same names as they appear in a command line. */
 const PROTECTED_IN_COMMAND = /(^|[\s"'=/~])(\.(zshrc|zshenv|zprofile|bashrc|bash_profile|profile|netrc|npmrc|pypirc|gitconfig)\b|\.ssh\/|\.gnupg\/|\.aws\/|\.kube\/|LaunchAgents\/|\.git\/hooks\/|\.git\/config\b|authorized_keys\b)/;
 
 /** Whether a file is one of the protected ones. */
 export function isProtectedPath(p: string): boolean {
 	const home = realish(os.homedir());
-	// (A path of Windows says the same with its own separator.)
-	if (PROTECTED_ANYWHERE.test(p.replace(/\\/g, "/"))) return true;
+	// (A path of Windows says the same with its own separator; macOS and Windows ignore case by default.)
+	const normalized = p.replace(/\\/g, "/");
+	if ((process.platform === "darwin" || process.platform === "win32" ? PROTECTED_ANYWHERE_ICASE : PROTECTED_ANYWHERE).test(normalized)) return true;
 	return PROTECTED_HOME.some((rel) => isInside(path.join(home, rel), p));
 }
 
@@ -63,16 +63,41 @@ const READ_ONLY_GIT = new Set(["status", "diff", "log", "show", "blame", "ls-fil
  */
 export function readOnlyCommand(command: string): boolean {
 	const text = command.trim();
-	if (!text || /[<>`]|\$\(|\$\{|\n/.test(text)) return false;
+	// Reject redirections, substitutions, newlines/CR, and single '&' (background execution, not '&&').
+	if (!text || /[<>`\r\n]|\$\(|\$\{/.test(text) || /(^|[^&])&([^&]|$)/.test(text)) return false;
 	for (const part of text.split(/\s*(?:&&|\|\||;|\|)\s*/)) {
 		const words = part.trim().split(/\s+/);
 		const name = words[0]?.split("/").pop() ?? "";
 		if (!name) return false;
 		if (name === "git") {
-			const sub = words.slice(1).find((w) => !w.startsWith("-")) ?? "";
+			// Reject config/exec overrides (-c, --config-env, --exec-path) that can run arbitrary programs.
+			if (words.slice(1).some((w) => w === "-c" || w.startsWith("-c") || w === "--config-env" || w.startsWith("--config-env=") || w === "--exec-path" || w.startsWith("--exec-path="))) return false;
+			let idx = 1;
+			while (idx < words.length && words[idx].startsWith("-")) {
+				// Global flags that take a separate argument (e.g. -C <dir>).
+				if (["-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"].includes(words[idx])) idx += 2;
+				else idx += 1;
+			}
+			const sub = words[idx] ?? "";
+			const rest = words.slice(idx + 1);
 			if (!READ_ONLY_GIT.has(sub)) return false;
 			// "git branch -D x", "git remote add", "git tag -d": the same word, another thing.
 			if (/\s(-[dDmM]\b|--delete\b|--force\b|add\b|remove\b|rm\b|set-url\b|rename\b)/.test(part)) return false;
+			// Bare positional args on branch/tag create a new branch or tag; -a/-s/-u/-F on tag create tags.
+			if (sub === "branch") {
+				if (rest.some((w) => /^-[cCmMdDf]$|^--(move|copy|delete|force|create-reflog|set-upstream-to|unset-upstream|edit-description|track|no-track)(=|$)/.test(w))) return false;
+				const hasList = rest.some((w) => w === "-l" || w === "--list" || w === "--contains" || w === "--no-contains" || w === "--merged" || w === "--no-merged" || w === "--points-at");
+				if (!hasList && rest.some((w) => !w.startsWith("-"))) return false;
+			}
+			if (sub === "tag") {
+				if (rest.some((w) => /^-[asumFdDf]$|^--(annotate|sign|local-user|message|file|delete|force|cleanup)(=|$)/.test(w))) return false;
+				const hasList = rest.some((w) => w === "-l" || w === "--list" || w === "-v" || w === "--verify" || w === "--contains" || w === "--no-contains" || w === "--merged" || w === "--no-merged" || w === "--points-at");
+				if (!hasList && rest.some((w) => !w.startsWith("-"))) return false;
+			}
+			if (sub === "remote") {
+				const subArg = rest.find((w) => !w.startsWith("-"));
+				if (subArg && subArg !== "show" && subArg !== "get-url") return false;
+			}
 			// "git diff --output $HOME/.zshrc": the subcommand only looks, the option writes its answer
 			// into a file, which the next program to start may read. (git has no short form of it:
 			// "git ls-files -o" is --others, and only looks.)
@@ -80,8 +105,27 @@ export function readOnlyCommand(command: string): boolean {
 			continue;
 		}
 		if (!READ_ONLY.has(name)) return false;
-		if (name === "find" && /\s-(delete|exec|execdir|ok|fprint)/.test(part)) return false;
+		if (name === "find" && /\s-(delete|exec|execdir|ok|okdir|fprint|fls)/.test(part)) return false;
+		if (name === "fd" && /\s(-[xX]\b|--exec\b|--exec-batch\b)/.test(part)) return false;
+		if (name === "rg" && /\s--pre(=|\s|$)/.test(part)) return false;
 		if ((name === "sort" || name === "tree" || name === "uniq") && /\s-o\b|\s--output/.test(part)) return false;
+		// "uniq input output" writes to its second positional argument.
+		if (name === "uniq") {
+			let pos = 0;
+			for (let i = 1; i < words.length; i++) {
+				const w = words[i];
+				if (w === "--") {
+					pos += words.length - i - 1;
+					break;
+				}
+				if (w.startsWith("-") && w !== "-") {
+					if (["-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"].includes(w)) i++;
+					continue;
+				}
+				pos++;
+			}
+			if (pos > 1) return false;
+		}
 		if (name === "env" && words.length > 1) return false;
 	}
 	return true;
@@ -139,6 +183,8 @@ export interface ActionContext {
 	cwd: string;
 	/** Whether this session's shell reaches beyond the agent's own folders: the account, the network, or no sandbox at all. */
 	shellReaches: boolean;
+	/** Whether this tool is a family router for the current session (src/catalogue.ts). */
+	router?: boolean;
 	/** For a tool of an MCP server: whether the server says it only reads, and whether its acting tools are to be looked at. */
 	mcp?: { readOnly: boolean; watched: boolean };
 	/** For a tool of the bundled app control server: whether it only looks at an app. */
@@ -147,6 +193,8 @@ export interface ActionContext {
 	sends: boolean;
 	/** For the send tool: whether the source it names reaches the owner and nobody else (`toOwner` of its type). */
 	toOwner?: boolean;
+	/** Whether this conversation has handled outside content. */
+	tainted?: boolean;
 	/** Whether an address is one the agent can read anyway. */
 	reachable(url: unknown): boolean;
 	/** For a shell without a sandbox: why a command is critical because of what it names (pine's own program files), or undefined. */
@@ -164,7 +212,7 @@ export interface Action {
 /** Sort a tool call into its class. The one place that knows. */
 export function classify(tool: string, input: any, ctx: ActionContext): Action {
 	// A tool that only hands the call on to the tool that is meant: that call is the one that is looked at.
-	if (ROUTERS.has(tool)) return { cls: "look" };
+	if (ctx.router) return { cls: "look" };
 	// A message to the owner themself is not information leaving: who reads it is who the agent works for,
 	// and an answer in their own chat reaches them the same way. So an agent that watches something can
 	// tell its owner what it saw without the owner having to be there to allow it.
@@ -192,16 +240,19 @@ export function classify(tool: string, input: any, ctx: ActionContext): Action {
 		if (readOnlyCommand(command)) return { cls: "look" };
 		return { cls: ctx.shellReaches ? "reach" : "local" };
 	}
-	if (tool === "write" || tool === "edit") {
+	if (tool === "write" || tool === "edit" || tool === "download") {
 		const given = typeof input?.path === "string" && input.path ? input.path : ".";
-		if (ownFileOf(ctx.roots, given, ctx.cwd)) return { cls: "own", note: "the agent's own memory, instructions or skills" };
+		if (tool !== "download" && ownFileOf(ctx.roots, given, ctx.cwd)) return { cls: "own", note: "the agent's own memory, instructions or skills" };
 		const target = tilde(given);
 		const p = realish(path.isAbsolute(target) ? target : path.join(ctx.cwd, target));
 		if (isProtectedPath(p)) return { cls: "critical", note: "a file that makes other programs run or holds the keys to the account" };
+		const watched = [ctx.roots.workspace, ...(ctx.roots.folder ? [ctx.roots.folder] : [])];
+		if (watched.some((r) => isGitRunPath(r, p))) return { cls: "critical", note: "a repository's hooks or configuration, which make git run programs" };
+		if (ctx.tainted && (watched.some((r) => isInstructionPath(r, p)) || isOwnFile(ctx.roots, p))) return { cls: "critical", note: "changes agent instructions, which another agent or later run will read" };
+		if (tool === "download") return { cls: ctx.reachable(input?.url) ? "local" : "reach" };
 		const mine = [ctx.roots.workspace, ctx.roots.sandboxHome, ...(ctx.roots.folder ? [ctx.roots.folder] : [])];
 		return { cls: mine.some((r) => isInside(r, p)) ? "local" : "reach" };
 	}
-	if (tool === "download") return { cls: ctx.reachable(input?.url) ? "local" : "reach" };
 	// What another agent hands back can carry its files into this conversation, and one that read
 	// outside content could send them on: after outside content every delegation is put to the owner.
 	if (tool === "delegate") return { cls: "send", note: "hands a task to another agent, whose answer can bring that agent's files back" };

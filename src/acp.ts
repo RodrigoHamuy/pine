@@ -1,0 +1,1463 @@
+// Agent Client Protocol: another vendor's agent program (Google's Antigravity, Claude Code, Gemini
+// CLI, Codex, OpenCode) as the model of a pine agent, signed in with the owner's own plan.
+//
+// pine starts the vendor's program, unchanged, and speaks ACP with it (JSON-RPC 2.0, one message a
+// line, over its stdin and stdout). To pi it is a provider like any other (`registerProvider` with a
+// `streamSimple` of pine's), so a conversation on it keeps its session file, the gate, the sandbox,
+// events, boards, delegation, swarms and every UI. The program runs its own loop; pine's tools reach
+// it as an MCP server of pine's (the bridge, below), and each call it makes to one of them goes back
+// through pi and pine's gate: the step ends at the call, pi runs the tool, the result answers it.
+//
+// The program's own tools are off. It is offered no file system and no terminal, every permission
+// it asks for is refused, and it runs in a sandbox of its own whatever the agent's mode: its install
+// folder read, its home written, nothing of pine's home, no agent's workspace (`harnessRoots`). A tool
+// call of its own that pine did not cause is noted in the answer and, where it may have read
+// something from outside, marks the conversation.
+//
+// What is installed is `<home>/acp/acp.json`, written only by the owner's hand (`pine acp`, the
+// control API: src/acp-install.ts). Nothing an agent writes starts, configures or installs one.
+
+import { type ChildProcess, spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { type AssistantMessage, type AssistantMessageEventStream, createAssistantMessageEventStream, getCurrentTools, type Message, type Model, type SimpleStreamOptions, type Tool, type TranscriptContext } from "@earendil-works/pi-ai";
+import type { AgentConfig, PineConfig } from "./config.ts";
+import { realish, type Roots, SANDBOX_BIN, sandboxArgv, sandboxKind } from "./security.ts";
+import { errText, type Logger } from "./util.ts";
+
+/** The api name pi knows pine's provider by. */
+export const ACP_API = "pine-acp";
+/** A provider of pi's for an ACP program is named after it: `acp-<id>`. */
+export const ACP_PREFIX = "acp-";
+/** The model that leaves the choice to the program. Every program has it. */
+export const DEFAULT_MODEL = "default";
+
+/** One program the owner installed, as `<home>/acp/acp.json` lists it. */
+export interface AcpEntry {
+	/** What the owner calls it ("Google Antigravity"). */
+	name: string;
+	version?: string;
+	/** Where it was installed: read, never written, by its process. */
+	dir: string;
+	/** The program and its arguments. An absolute path. */
+	command: string;
+	args?: string[];
+	/** Fixed values of the registry's entry, never a secret. */
+	env?: Record<string, string>;
+	/** Its models, as it named them when it was asked last (`pine acp models`), besides `default`. */
+	models?: Array<{ id: string; name?: string }>;
+	/** Seconds the program waits for an MCP tool call before it gives up on it. pine answers a little before. */
+	toolPatienceSec?: number;
+	/** How it signs in (its `authMethods`), as it said when it was installed. */
+	auth?: Array<{ id: string; name?: string; description?: string; type?: string }>;
+	/** Set when the last probe could not open a session without a sign-in; cleared once one succeeds. */
+	signIn?: string;
+}
+
+export interface AcpFile {
+	harnesses: Record<string, AcpEntry>;
+	/** Minutes without a turn after which a program is stopped. */
+	idleMinutes?: number;
+}
+
+export const acpDir = (home: string) => path.join(home, "acp");
+export const acpFile = (home: string) => path.join(acpDir(home), "acp.json");
+/** Where a program keeps its sign-in and its own state: pine's home, outside `data/`, never read by pine. */
+export const harnessHome = (home: string, id: string) => path.join(acpDir(home), id, "home");
+
+/** What is installed. A file that does not load counts as nothing installed, and says why. */
+export function readAcp(home: string, warn: (problem: string) => void = () => {}): AcpFile {
+	const file = acpFile(home);
+	if (!fs.existsSync(file)) return { harnesses: {} };
+	try {
+		const json = JSON.parse(fs.readFileSync(file, "utf8"));
+		const harnesses: Record<string, AcpEntry> = {};
+		for (const [id, e] of Object.entries<any>(json?.harnesses ?? {})) {
+			const problem = entryProblem(id, e);
+			if (problem) warn(`${file}: ${problem}`);
+			else harnesses[id] = e;
+		}
+		return { harnesses, idleMinutes: typeof json.idleMinutes === "number" ? json.idleMinutes : undefined };
+	} catch (e) {
+		warn(`${file} does not load: ${errText(e)}`);
+		return { harnesses: {} };
+	}
+}
+
+export const ID = /^[a-z0-9][a-z0-9-]{0,40}$/;
+
+function entryProblem(id: string, e: any): string | undefined {
+	if (!ID.test(id)) return `"${id}" is not a name for an ACP program (lowercase letters, digits and dashes)`;
+	if (!e || typeof e !== "object") return `"${id}" has no settings`;
+	if (typeof e.command !== "string" || !path.isAbsolute(e.command)) return `"${id}": "command" has to be an absolute path`;
+	if (typeof e.dir !== "string" || !path.isAbsolute(e.dir)) return `"${id}": "dir" has to be an absolute path`;
+	if (e.args !== undefined && (!Array.isArray(e.args) || e.args.some((a: unknown) => typeof a !== "string"))) return `"${id}": "args" has to be a list of words`;
+	return undefined;
+}
+
+export function writeAcp(home: string, file: AcpFile): void {
+	fs.mkdirSync(acpDir(home), { recursive: true });
+	const tmp = `${acpFile(home)}.${process.pid}.tmp`;
+	fs.writeFileSync(tmp, `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 });
+	fs.renameSync(tmp, acpFile(home));
+}
+
+/** The models of a program as pi lists them: `default` first, then what it named. */
+export function modelsOf(entry: AcpEntry): Array<{ id: string; name: string }> {
+	const seen = new Set<string>([DEFAULT_MODEL]);
+	const out = [{ id: DEFAULT_MODEL, name: `${entry.name} (its own choice)` }];
+	for (const m of entry.models ?? []) {
+		if (typeof m?.id !== "string" || !m.id || seen.has(m.id)) continue;
+		seen.add(m.id);
+		out.push({ id: m.id, name: `${entry.name}: ${m.name ?? m.id}` });
+	}
+	return out;
+}
+
+// --- JSON-RPC over a line each -------------------------------------------------------------
+
+type Handler = (params: any) => Promise<unknown> | unknown;
+
+/** JSON-RPC 2.0, one message a line, both ways: what ACP is on stdio. */
+export class Rpc {
+	private next = 1;
+	private waiting = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+	private buf = "";
+	closed?: Error;
+	private out: NodeJS.WritableStream;
+	private handle: (method: string, params: any) => Promise<unknown> | unknown;
+	private log?: Logger;
+	constructor(out: NodeJS.WritableStream, input: NodeJS.ReadableStream, handle: (method: string, params: any) => Promise<unknown> | unknown, log?: Logger) {
+		this.out = out;
+		this.handle = handle;
+		this.log = log;
+		input.setEncoding?.("utf8");
+		input.on("data", (chunk: string) => {
+			this.buf += chunk;
+			for (let i = this.buf.indexOf("\n"); i >= 0; i = this.buf.indexOf("\n")) {
+				const line = this.buf.slice(0, i).trim();
+				this.buf = this.buf.slice(i + 1);
+				if (line) this.take(line);
+			}
+			// A line without an end that grows without bound is no message of ACP's.
+			if (this.buf.length > 64 * 1024 * 1024) this.buf = "";
+		});
+	}
+
+	private take(line: string): void {
+		let msg: any;
+		try {
+			msg = JSON.parse(line);
+		} catch {
+			this.log?.debug("ACP: a line that is no JSON", line.slice(0, 200));
+			return;
+		}
+		if (msg && typeof msg === "object" && "id" in msg && !("method" in msg)) {
+			const w = this.waiting.get(msg.id);
+			if (!w) return;
+			this.waiting.delete(msg.id);
+			if (msg.error) w.reject(Object.assign(new Error(String(msg.error.message ?? "the program refused")), { code: msg.error.code, data: msg.error.data }));
+			else w.resolve(msg.result);
+			return;
+		}
+		if (typeof msg?.method !== "string") return;
+		const reply = (body: object) => {
+			if (msg.id !== undefined && msg.id !== null) this.write({ jsonrpc: "2.0", id: msg.id, ...body });
+		};
+		Promise.resolve()
+			.then(() => this.handle(msg.method, msg.params ?? {}))
+			.then(
+				(result) => reply({ result: result ?? null }),
+				(e) => reply({ error: { code: typeof e?.code === "number" ? e.code : -32603, message: errText(e) } }),
+			);
+	}
+
+	private write(msg: object): void {
+		if (this.closed) return;
+		this.out.write(`${JSON.stringify(msg)}\n`);
+	}
+
+	request<T = any>(method: string, params: unknown): Promise<T> {
+		if (this.closed) return Promise.reject(this.closed);
+		const id = this.next++;
+		return new Promise<T>((resolve, reject) => {
+			this.waiting.set(id, { resolve, reject });
+			this.write({ jsonrpc: "2.0", id, method, params });
+		});
+	}
+
+	notify(method: string, params: unknown): void {
+		this.write({ jsonrpc: "2.0", method, params });
+	}
+
+	close(why: Error): void {
+		this.closed ??= why;
+		for (const w of this.waiting.values()) w.reject(why);
+		this.waiting.clear();
+	}
+}
+
+/** An error ACP's way: a method the client does not have. */
+const notOffered = (what: string) => Object.assign(new Error(`pine offers no ${what}`), { code: -32601 });
+
+// --- The sandbox of a program ---------------------------------------------------------------
+
+/**
+ * What a program's process may touch: its install folder and pine's `open` read, its home written,
+ * pine's home closed otherwise (configuration, secrets, data, every agent's workspace), and the
+ * owner's own home closed as for any agent. The network is on: it talks to its vendor.
+ */
+export function harnessRoots(cfg: PineConfig, id: string, entry: AcpEntry): Roots {
+	const own = realish(harnessHome(cfg.home, id));
+	const dir = realish(entry.dir);
+	const home = realish(cfg.home);
+	// Node itself, where it lies in the owner's home (nvm, fnm): a program of npm's runs on it.
+	const node = realish(path.dirname(path.dirname(process.execPath)));
+	const ownedRead = [...new Set([dir, own, SANDBOX_BIN, node])];
+	return {
+		workspace: own,
+		sandboxHome: own,
+		home,
+		cwd: own,
+		read: ownedRead,
+		write: [own],
+		ownedRead,
+		ownedWrite: [own],
+		shared: [],
+		ownDirs: [],
+		secrets: [path.join(home, ".env"), path.join(home, "auth.json"), path.join(home, "models.json"), path.join(home, "pine.json"), realish(cfg.dataDir)],
+		others: Object.values(cfg.agents).map((a) => realish(a.workspace)),
+		sources: [],
+	};
+}
+
+/** What a program's refusal says, and where it wants a sign-in (ACP's auth_required, -32000), the command that does it. */
+function signInHint(id: string, e: unknown): string {
+	const text = errText(e);
+	const auth = (e as { code?: unknown })?.code === -32000 || /\b(auth(entication)? required|not logged in|log ?in|sign ?in)\b/i.test(text);
+	return auth ? `${text}. Sign in to it in Settings > Models > Agent Client Protocol, or in a terminal: pine acp login ${id}` : text;
+}
+
+/**
+ * How a program takes pine's prompt for a session: in place of its own (`override`), else after it
+ * (`append`), as its capabilities list them. Nothing where it takes none: pine's prompt is then the
+ * first words of the first prompt.
+ */
+function promptMode(proc: Proc): "override" | "append" | undefined {
+	const modes = proc.caps?.agentCapabilities?.sessionCapabilities?.systemPrompt?.mode;
+	return modes?.override ? "override" : modes?.append ? "append" : undefined;
+}
+
+/** What a program's command is put behind: its sandbox (`harnessRoots`), with the network. Its sign-in runs behind it too. */
+export function harnessArgv(cfg: PineConfig, id: string, entry: AcpEntry): string[] {
+	return sandboxArgv(cfg, harnessAgent(cfg), harnessRoots(cfg, id, entry), "normal", true);
+}
+
+/** The agent settings the sandbox reads, for a process that is no agent's. */
+function harnessAgent(cfg: PineConfig): AgentConfig {
+	const any = Object.values(cfg.agents)[0];
+	return { ...(any as AgentConfig), id: "_acp", sandbox: { ...(any?.sandbox as AgentConfig["sandbox"]), network: true, read: [], write: [], env: {}, sharedTmp: false } };
+}
+
+/** Why a program cannot run on this computer, or nothing. */
+export function cannotRun(): string | undefined {
+	return sandboxKind() === undefined ? "this computer has no sandbox for it (pine runs ACP programs only in one)" : undefined;
+}
+
+// --- The bridge: pine's tools as an MCP server, one address per session ----------------------
+
+interface Held {
+	id: string;
+	name: string;
+	args: Record<string, unknown>;
+	answer(result: McpResult): void;
+	timer?: NodeJS.Timeout;
+	/** Answered already: with its result, with "stopped", or before its result was there (the program's patience). */
+	done?: boolean;
+}
+
+interface McpResult {
+	content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
+	isError?: boolean;
+}
+
+type Ev = { t: "text"; s: string } | { t: "thought"; s: string } | { t: "call"; held: Held } | { t: "usage"; used: number } | { t: "end"; seq: number; reason: string; error?: string };
+
+/** One conversation's session with a program. */
+interface Sess {
+	harness: string;
+	proc: Proc;
+	/** The program's id for it. */
+	id: string;
+	/** pi's id of the conversation's session. */
+	pi: string;
+	/** The word in its bridge's address. */
+	word: string;
+	/** The tools of the last request: what the bridge lists. */
+	tools: Tool[];
+	/** How many messages of the conversation the program has been given, and their roles and times. */
+	seen: number;
+	print: string;
+	/** What it had been given before the prompt that runs now: a prompt that fails is sent again on pi's retry. */
+	undo?: { seen: number; print: string };
+	queue: Ev[];
+	wake?: () => void;
+	/** Calls of pine's tools the program waits for, by the id the step gave them. */
+	held: Map<string, Held>;
+	/** Calls answered before their result was there (the program's patience): their results go in a message. */
+	released: Map<string, string>;
+	/** What goes with the next prompt: results that came late, what the owner wrote while a call ran. */
+	late: string[];
+	/** The number of the last prompt sent, and whether it still runs. */
+	seq: number;
+	prompting: boolean;
+	/** The number of a prompt a stop was sent for: what the program still says of it is dropped. */
+	cancelled: number;
+	/** Tool calls of the program's own it announced, with how many of pine's had been made by then. */
+	own: Map<string, { title: string; kind?: string; bridged: number }>;
+	bridged: number;
+	model?: string;
+	effort?: string;
+	/** Its options (`configOptions`), by category. */
+	options: Record<string, { id: string; values: string[] }>;
+	/** What the conversation is, for notes and marks. */
+	conv: Conversation;
+}
+
+/** A conversation as the bridge needs to know it: found by pi's session id. */
+export interface Conversation {
+	agent: string;
+	/** "agent:session" */
+	key: string;
+	/** The folder its tools start in. Not the program's folder: the program cannot read it. */
+	cwd: string;
+	/** Mark the conversation as having read outside content. */
+	taint(reason: string): void;
+}
+
+/** One running program. Its sessions are conversations of any agent; it is stopped when idle. */
+interface Proc {
+	id: string;
+	child: ChildProcess;
+	rpc: Rpc;
+	ready: Promise<any>;
+	caps: any;
+	sessions: Map<string, Sess>;
+	idle?: NodeJS.Timeout;
+	gone?: string;
+}
+
+/** A usage limit of the account a program is signed in with, as it last reported it (Claude Agent: `_claude/rateLimit`). */
+export interface AcpLimit {
+	/** "allowed", "allowed_warning" (close to it), "rejected" (used up). */
+	status: string;
+	/** Which window: "five_hour", "seven_day", "seven_day_opus" … */
+	type?: string;
+	/** When it resets, in milliseconds. */
+	resetsAt?: number;
+	/** How much of it is used, in percent. */
+	used?: number;
+	/** When pine heard it. */
+	at: number;
+}
+
+/** What a program says about a limit, taken apart into values pine checked: never its text. */
+export function limitOf(raw: unknown, now = Date.now()): AcpLimit | undefined {
+	if (!raw || typeof raw !== "object") return undefined;
+	const r = raw as Record<string, unknown>;
+	const word = (v: unknown) => (typeof v === "string" && /^[a-z][a-z0-9_]{0,39}$/.test(v) ? v : undefined);
+	const status = word(r.status);
+	if (!status) return undefined;
+	const resets = typeof r.resetsAt === "number" && Number.isFinite(r.resetsAt) && r.resetsAt > 0 ? (r.resetsAt < 1e12 ? r.resetsAt * 1000 : r.resetsAt) : undefined;
+	const u = typeof r.utilization === "number" && Number.isFinite(r.utilization) && r.utilization >= 0 ? (r.utilization <= 1 ? r.utilization * 100 : r.utilization) : undefined;
+	return { status, ...(word(r.rateLimitType) ? { type: word(r.rateLimitType) } : {}), ...(resets ? { resetsAt: resets } : {}), ...(u !== undefined ? { used: Math.min(100, Math.round(u)) } : {}), at: now };
+}
+
+/** A limit's window in words. */
+export function limitName(type: string | undefined): string {
+	const names: Record<string, string> = { five_hour: "5-hour limit", seven_day: "weekly limit", seven_day_opus: "weekly Opus limit", seven_day_sonnet: "weekly Sonnet limit", overage: "extra usage" };
+	return type ? (names[type] ?? `${type.replace(/_/g, " ")} limit`) : "usage limit";
+}
+
+/** When a limit resets, in this computer's time: "at 23:00", "on Friday at 09:00". */
+export function resetWhen(ms: number, now = Date.now()): string {
+	const at = new Date(ms);
+	const time = at.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+	if (at.toDateString() === new Date(now).toDateString()) return `at ${time}`;
+	return `on ${at.toLocaleDateString("en-US", { weekday: "long" })}${ms - now > 6 * 86400_000 ? ` ${at.toLocaleDateString("sv-SE")}` : ""} at ${time}`;
+}
+
+/** A limit as one line for the owner: "5-hour limit: 72% used, resets at 23:00". */
+export function limitLine(limit: AcpLimit, now = Date.now()): string {
+	const state = limit.status === "rejected" ? "used up" : limit.used !== undefined ? `${limit.used}% used` : limit.status === "allowed_warning" ? "nearly used up" : "not reached";
+	return `${limitName(limit.type)}: ${state}${limit.resetsAt ? `, resets ${resetWhen(limit.resetsAt, now)}` : ""}`;
+}
+
+/** Why a turn stopped at a limit, for the conversation. */
+export function limitText(name: string, limit: AcpLimit): string {
+	return `${name}'s ${limitName(limit.type)} is used up${limit.resetsAt ? `; it resets ${resetWhen(limit.resetsAt)}` : ""}. Choose another model for this agent until then, or wait.`;
+}
+
+/** Which session of a program a conversation had: taken up again after a restart where the conversation is still what it heard. */
+interface SessionNote {
+	session: string;
+	seen: number;
+	print: string;
+	at: number;
+}
+
+/** How many conversations' notes a program keeps: the oldest go first. */
+const NOTES_KEPT = 200;
+
+const notesFile = (home: string, id: string) => path.join(acpDir(home), id, "sessions.json");
+
+function readNotes(home: string, id: string): Record<string, SessionNote> {
+	try {
+		const raw = JSON.parse(fs.readFileSync(notesFile(home, id), "utf8"));
+		return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+	} catch {
+		return {};
+	}
+}
+
+const STILL_RUNNING = "This tool is still running. Its result will come in a later message from pine. Go on with something else, or end your turn and wait for it.";
+
+/**
+ * The provider side of ACP: the programs the owner installed, as providers of pi's, their
+ * processes, and the bridge that hands their calls of pine's tools to pi.
+ */
+export class AcpHost {
+	private procs = new Map<string, Promise<Proc>>();
+	private bySess = new Map<string, Sess>();
+	private byWord = new Map<string, Sess>();
+	/** The tools of a session that is being opened, by its word: what the bridge lists before the session is there. */
+	private early = new Map<string, Sess["tools"]>();
+	/** The last usage limit each program reported, by its id. */
+	private limits = new Map<string, AcpLimit>();
+	private door?: http.Server;
+	private doorPort = 0;
+	private file: AcpFile = { harnesses: {} };
+	private watched = new WeakSet<AbortSignal>();
+
+	private cfg: PineConfig;
+	private log: Logger;
+	/** The conversation of a pi session id, if it is one of pine's. */
+	private find: (piSession: string) => Conversation | undefined;
+
+	constructor(cfg: PineConfig, log: Logger, find: (piSession: string) => Conversation | undefined) {
+		this.cfg = cfg;
+		this.log = log;
+		this.find = find;
+	}
+
+	get installed(): AcpFile {
+		return this.file;
+	}
+
+	/** Read what is installed and register each program on pi's model runtime. */
+	register(runtime: { registerProvider(id: string, config: any): void; unregisterProvider?(id: string): void }): void {
+		const before = Object.keys(this.file.harnesses);
+		this.file = readAcp(this.cfg.home, (p) => this.log.warn(p));
+		for (const id of before) if (!this.file.harnesses[id]) runtime.unregisterProvider?.(ACP_PREFIX + id);
+		for (const [id, entry] of Object.entries(this.file.harnesses)) {
+			runtime.registerProvider(ACP_PREFIX + id, {
+				name: entry.name,
+				api: ACP_API,
+				// Nobody's key: the program signs in itself. pi wants something here for a provider to count as ready.
+				apiKey: "acp",
+				baseUrl: "acp:",
+				streamSimple: (model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions) => this.stream(id, model, context, options),
+				models: modelsOf(entry).map((m) => ({
+					id: m.id,
+					name: m.name,
+					api: ACP_API,
+					reasoning: false,
+					input: ["text", "image"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					// Far above any conversation: pi never compacts one. The program keeps its own context.
+					contextWindow: 100_000_000,
+					maxTokens: 1_000_000,
+				})),
+			});
+		}
+	}
+
+	/** Stop every program, close the bridge. */
+	async stop(): Promise<void> {
+		for (const p of this.procs.values()) p.then((proc) => this.kill(proc, "pine stopped")).catch(() => {});
+		this.procs.clear();
+		this.door?.close();
+		this.door = undefined;
+		this.doorReady = undefined;
+		this.doorPort = 0;
+	}
+
+	/** Forget a conversation's session: its next turn opens a new one and hands the program the conversation so far. */
+	forget(piSession: string): void {
+		const s = this.bySess.get(piSession);
+		if (s) this.close(s);
+	}
+
+	/**
+	 * Ask a program what it is: how it signs in, and its models (the values of its option of category
+	 * model). Both are kept in acp.json, so that pi lists the models without starting it.
+	 */
+	async probe(id: string): Promise<{ models: string[]; auth: string[]; signIn?: string }> {
+		this.file = readAcp(this.cfg.home, (p) => this.log.warn(p));
+		const proc = await this.proc(id);
+		const auth = (Array.isArray(proc.caps?.authMethods) ? proc.caps.authMethods : []).filter((m: any) => typeof m?.id === "string").map((m: any) => ({ id: String(m.id), ...(typeof m.name === "string" ? { name: m.name } : {}), ...(typeof m.description === "string" ? { description: m.description.slice(0, 300) } : {}), ...(typeof m.type === "string" ? { type: m.type } : {}) }));
+		let models: Array<{ id: string; name?: string }> | undefined;
+		let signIn: string | undefined;
+		try {
+			const created: any = await proc.rpc.request("session/new", { cwd: realish(harnessHome(this.cfg.home, id)), mcpServers: [], ...PLAIN });
+			const option = (Array.isArray(created?.configOptions) ? created.configOptions : []).find((o: any) => o?.category === "model");
+			models = (Array.isArray(option?.options) ? option.options : []).flatMap((v: any) => (Array.isArray(v?.options) ? v.options : [v])).filter((v: any) => typeof v?.value === "string").map((v: any) => ({ id: String(v.value), ...(typeof v.name === "string" ? { name: v.name.slice(0, 80) } : {}) }));
+			if (typeof created?.sessionId === "string" && proc.caps?.agentCapabilities?.sessionCapabilities?.close) await proc.rpc.request("session/close", { sessionId: created.sessionId }).catch(() => {});
+		} catch (e) {
+			signIn = errText(e);
+		}
+		const file = readAcp(this.cfg.home);
+		const entry = file.harnesses[id];
+		if (entry) {
+			entry.auth = auth;
+			if (models) entry.models = models;
+			if (signIn) entry.signIn = signIn;
+			else delete entry.signIn;
+			writeAcp(this.cfg.home, file);
+			this.file = file;
+		}
+		return { models: (models ?? entry?.models ?? []).map((m) => m.id), auth: auth.map((a: any) => a.name ?? a.id), ...(signIn ? { signIn } : {}) };
+	}
+
+	/** Stop a program now: it was removed, updated or signed in again. Its sessions are gone; conversations take up again on their next turn. */
+	async drop(id: string): Promise<void> {
+		const p = this.procs.get(id);
+		this.procs.delete(id);
+		const proc = await p?.catch(() => undefined);
+		if (proc) this.kill(proc, "stopped by the owner");
+	}
+
+	/** The usage limit a program last reported, for the owner's list (`GET /acp`). */
+	limit(id: string): AcpLimit | undefined {
+		return this.limits.get(id);
+	}
+
+	/** Which programs run now, for the owner's overview. */
+	running(): string[] {
+		return [...this.procs.keys()];
+	}
+
+	// --- A step of pi's loop ---
+
+	private stream(id: string, model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream {
+		const out = createAssistantMessageEventStream();
+		const msg: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: ACP_API,
+			provider: model.provider,
+			model: model.id,
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop",
+			timestamp: Date.now(),
+		} as AssistantMessage;
+		const fail = (reason: "error" | "aborted", text: string) => {
+			this.log.debug(`ACP ${id}: the step ended (${reason}): ${text}`);
+			msg.stopReason = reason;
+			msg.errorMessage = text;
+			out.push({ type: "error", reason, error: { ...msg } });
+			out.end({ ...msg });
+		};
+		(async () => {
+			const why = cannotRun();
+			if (why) return fail("error", `${this.nameOf(id)} cannot run: ${why}.`);
+			const conv = options?.sessionId ? this.find(options.sessionId) : undefined;
+			if (!conv || !options?.sessionId) return await this.once(id, model, context, options, msg, out);
+			const sess = await this.sessionFor(id, conv, options.sessionId, model, context, options);
+			await this.step(sess, context, options, msg, out);
+		})().catch((e) => fail(options?.signal?.aborted ? "aborted" : "error", `${this.nameOf(id)}: ${signInHint(id, e)}`));
+		return out;
+	}
+
+	private nameOf(id: string): string {
+		return this.file.harnesses[id]?.name ?? id;
+	}
+
+	/** A request without a conversation (a summary, the judge of a goal): a session of its own, no tools, one prompt, closed after. */
+	private async once(id: string, model: Model<any>, context: TranscriptContext, options: SimpleStreamOptions | undefined, msg: AssistantMessage, out: AssistantMessageEventStream): Promise<void> {
+		const proc = await this.proc(id);
+		const created: any = await proc.rpc.request("session/new", { cwd: realish(harnessHome(this.cfg.home, id)), mcpServers: [], ...this.systemPrompt(proc, context), ...PLAIN });
+		const sess = this.newSess(id, proc, created, "", { agent: "", key: "", cwd: "", taint: () => {} });
+		await this.choose(sess, model, options);
+		const blocks = this.blocks(proc, [...this.systemFallback(proc, context, true), { type: "text", text: transcript(nonSystem(context.messages)) }]);
+		this.prompt(sess, blocks);
+		try {
+			await this.consume(sess, options, msg, out);
+		} finally {
+			this.close(sess);
+		}
+	}
+
+	/** The conversation's session: the one it has, or a new one that is handed the conversation so far. */
+	private async sessionFor(id: string, conv: Conversation, pi: string, model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions): Promise<Sess> {
+		const msgs = nonSystem(context.messages);
+		let sess = this.bySess.get(pi);
+		// Another program, or a conversation that was taken back or branched since (undo, a branch, a move): a session that knew something else is closed.
+		if (sess && (sess.harness !== id || sess.proc.gone || printOf(msgs.slice(0, sess.seen)) !== sess.print)) {
+			if (!sess.prompting || sess.harness !== id || sess.proc.gone) {
+				this.close(sess);
+				sess = undefined;
+			}
+		}
+		if (!sess) {
+			const proc = await this.proc(id);
+			const word = crypto.randomBytes(18).toString("base64url");
+			// A program may connect to the bridge while it opens the session (Claude Code does, and lists the tools then):
+			// the door knows the word and the tools before session/new returns.
+			this.early.set(word, getCurrentTools(context.messages));
+			// Its own home, not the conversation's folder: its sandbox closes that, and a program that checks its folder (Claude Code)
+			// refuses one it cannot read. pine's tools work in the conversation's folder, and the note before each message names it.
+			let created: any;
+			let resumed: SessionNote | undefined;
+			try {
+				const open = { cwd: this.sessionCwd(id, pi), mcpServers: [await this.bridgeFor(proc, word)], ...this.systemPrompt(proc, context), ...PLAIN };
+				// The session it had before a restart (or before the program was stopped when idle), where the conversation is still
+				// what that session heard: the program keeps what its tools returned, which a retelling leaves out.
+				const note = readNotes(this.cfg.home, id)[pi];
+				if (note && proc.caps?.agentCapabilities?.sessionCapabilities?.resume && note.seen <= msgs.length && printOf(msgs.slice(0, note.seen)) === note.print) {
+					try {
+						created = { ...(await proc.rpc.request("session/resume", { sessionId: note.session, ...open })), sessionId: note.session };
+						resumed = note;
+					} catch (e) {
+						this.log.info(`ACP ${id}: could not take up the session of ${conv.key} again (${errText(e)}); it is told the conversation anew`);
+					}
+				}
+				created ??= await proc.rpc.request("session/new", open);
+			} finally {
+				this.early.delete(word);
+			}
+			sess = this.newSess(id, proc, created, pi, conv);
+			if (resumed) {
+				sess.seen = resumed.seen;
+				sess.print = resumed.print;
+			}
+			sess.word = word;
+			this.byWord.set(word, sess);
+			this.bySess.set(pi, sess);
+		}
+		sess.conv = conv;
+		sess.tools = getCurrentTools(context.messages);
+		// pi's stop holds for the whole run, also while it runs a tool between two steps: the program's turn is cancelled then too.
+		const signal = options?.signal;
+		if (signal && !this.watched.has(signal)) {
+			this.watched.add(signal);
+			const s = sess;
+			signal.addEventListener("abort", () => this.cancel(s), { once: true });
+		}
+		await this.choose(sess, model, options);
+		return sess;
+	}
+
+	private newSess(harness: string, proc: Proc, created: any, pi: string, conv: Conversation): Sess {
+		if (typeof created?.sessionId !== "string") throw new Error("the program opened no session");
+		const sess: Sess = { harness, proc, id: created.sessionId, pi, word: "", tools: [], seen: 0, print: printOf([]), queue: [], held: new Map(), released: new Map(), late: [], seq: 0, prompting: false, cancelled: 0, own: new Map(), bridged: 0, options: {}, conv };
+		this.takeOptions(sess, created?.configOptions);
+		proc.sessions.set(sess.id, sess);
+		clearTimeout(proc.idle);
+		return sess;
+	}
+
+	private takeOptions(sess: Sess, options: unknown): void {
+		if (!Array.isArray(options)) return;
+		for (const o of options) {
+			if (typeof o?.id !== "string" || typeof o?.category !== "string") continue;
+			const values = (Array.isArray(o.options) ? o.options : []).flatMap((v: any) => (typeof v?.value === "string" ? [v.value] : Array.isArray(v?.options) ? v.options.map((w: any) => w?.value).filter((w: unknown) => typeof w === "string") : []));
+			sess.options[o.category] = { id: o.id, values };
+		}
+	}
+
+	/** The model, and the reasoning level where the program has one, as its options name them. */
+	private async choose(sess: Sess, model: Model<any>, options?: SimpleStreamOptions): Promise<void> {
+		const set = async (category: string, value: string) => {
+			const o = sess.options[category];
+			if (!o || !o.values.includes(value)) return false;
+			const r: any = await sess.proc.rpc.request("session/set_config_option", { sessionId: sess.id, configId: o.id, value }).catch((e) => {
+				this.log.warn(`ACP ${sess.harness}: could not set ${category} to ${value}`, errText(e));
+				return undefined;
+			});
+			this.takeOptions(sess, r?.configOptions);
+			return true;
+		};
+		if (model.id !== DEFAULT_MODEL && sess.model !== model.id && (await set("model", model.id))) sess.model = model.id;
+		const effort = options?.reasoning;
+		if (effort && sess.effort !== effort && (await set("thought_level", effort))) sess.effort = effort;
+	}
+
+	/** pine's prompt, where the program takes one for a session. */
+	private systemPrompt(proc: Proc, context: TranscriptContext): { systemPrompt?: { mode: string; content: Array<{ type: "text"; text: string }> } } {
+		const mode = promptMode(proc);
+		const text = systemText(context.messages);
+		return mode && text ? { systemPrompt: { mode, content: [{ type: "text", text }] } } : {};
+	}
+
+	/** pine's prompt as the first words of the first prompt, where the program takes none for a session. */
+	private systemFallback(proc: Proc, context: TranscriptContext, first: boolean): any[] {
+		if (!first || promptMode(proc)) return [];
+		const text = systemText(context.messages);
+		return text ? [{ type: "text", text: `<instructions from the owner of this session>\n${text}\n</instructions from the owner of this session>` }] : [];
+	}
+
+	/** One step: hand the program what is new since the last one, and pass on what it says until it calls a tool or ends its turn. */
+	private async step(sess: Sess, context: TranscriptContext, options: SimpleStreamOptions | undefined, msg: AssistantMessage, out: AssistantMessageEventStream): Promise<void> {
+		const msgs = nonSystem(context.messages);
+		const lastAnswer = msgs.findLastIndex((m) => m.role === "assistant");
+		const fresh = msgs.slice(Math.max(sess.seen, lastAnswer + 1));
+		const first = sess.seen === 0;
+		const results = new Map<string, McpResult>();
+		const words: any[] = [];
+		for (const m of fresh) {
+			if (m.role === "toolResult") results.set(m.toolCallId, resultOf(m));
+			else if (m.role === "user") words.push(...userBlocks(m));
+		}
+		// The results the program waits for answer its calls. What else came is said along with them.
+		if (sess.held.size) {
+			const said = words.length ? `\n\n[Written to you while this ran:]\n${words.map((b) => (b.type === "text" ? b.text : "[a picture]")).join("\n")}` : "";
+			const held = [...sess.held.values()];
+			held.forEach((h, i) => {
+				const r = results.get(h.id) ?? { content: [{ type: "text" as const, text: "This call got no result." }], isError: true };
+				results.delete(h.id);
+				if (i === held.length - 1 && said) r.content.push({ type: "text", text: said });
+				this.answer(sess, h, r);
+			});
+			words.length = 0;
+		}
+		// Results of calls that were answered already (the program's patience) go in a message of pine's.
+		for (const [callId, r] of results) {
+			const name = sess.released.get(callId);
+			if (!name) continue;
+			sess.released.delete(callId);
+			sess.late.push(`[pine] The result of your earlier call of ${name} (${r.isError ? "it failed" : "it is done"}):\n${r.content.map((c) => (c.type === "text" ? c.text : "[a picture]")).join("\n")}`);
+		}
+		this.log.debug(`ACP ${sess.harness}: a step of ${sess.conv.key}: ${fresh.map((m) => m.role).join(", ") || "nothing new"}; ${sess.held.size} held, ${sess.prompting ? "prompting" : "idle"}`);
+		const before = first ? msgs.slice(0, Math.max(0, msgs.length - fresh.length)) : [];
+		const undo = { seen: sess.seen, print: sess.print };
+		sess.seen = msgs.length;
+		sess.print = printOf(msgs);
+		this.note(sess);
+		if (!sess.prompting && !sess.held.size) {
+			const blocks = [...this.systemFallback(sess.proc, context, first)];
+			if (before.length) blocks.push({ type: "text", text: `[pine] You are taking up a conversation that began before this session. What was said, and which tools were called (their results are not repeated; call one again if you need what it returned):\n\n${transcript(before)}\n\n[pine] What follows is new.` });
+			for (const [callId, r] of results) if (!sess.released.has(callId)) blocks.push({ type: "text", text: `[pine] A result of a tool call of yours:\n${r.content.map((c) => (c.type === "text" ? c.text : "[a picture]")).join("\n")}` });
+			blocks.push(...sess.late.map((text) => ({ type: "text", text })), ...words);
+			sess.late = [];
+			if (!blocks.length) throw new Error("there was nothing new to tell it");
+			sess.undo = undo;
+			this.prompt(sess, this.blocks(sess.proc, blocks));
+		}
+		await this.consume(sess, options, msg, out);
+	}
+
+	/** Pictures only where the program reads them. */
+	private blocks(proc: Proc, blocks: any[]): any[] {
+		const images = proc.caps?.agentCapabilities?.promptCapabilities?.image === true;
+		return blocks.map((b) => (b.type === "image" && !images ? { type: "text", text: "[a picture was left out: this program does not read pictures]" } : b));
+	}
+
+	private prompt(sess: Sess, prompt: any[]): void {
+		const seq = ++sess.seq;
+		sess.prompting = true;
+		sess.proc.rpc
+			.request("session/prompt", { sessionId: sess.id, prompt })
+			.then(
+				(r: any) => this.push(sess, { t: "end", seq, reason: String(r?.stopReason ?? "end_turn") }),
+				(e) => {
+					// A turn stopped at a usage limit: said with the window and when it resets, as the program reported them.
+					const data = (e as { data?: any })?.data;
+					const limit = data?.errorKind === "rate_limit" ? (limitOf(data.rateLimit) ?? { status: "rejected", at: Date.now() }) : undefined;
+					if (limit) this.limits.set(sess.harness, { ...limit, status: "rejected" });
+					this.push(sess, { t: "end", seq, reason: "error", error: limit ? limitText(this.nameOf(sess.harness), limit) : signInHint(sess.harness, e) });
+				},
+			)
+			.finally(() => {
+				if (sess.seq !== seq) return;
+				sess.prompting = false;
+				this.idleLater(sess.proc);
+			});
+	}
+
+	private push(sess: Sess, ev: Ev): void {
+		const stopped = sess.cancelled === sess.seq && sess.prompting;
+		if (stopped && ev.t === "call") return this.release(sess, ev.held, { content: [{ type: "text", text: "Stopped by the owner." }], isError: true });
+		if (stopped && ev.t !== "end") return;
+		sess.queue.push(ev);
+		sess.wake?.();
+	}
+
+	private async next(sess: Sess, signal?: AbortSignal): Promise<Ev | undefined> {
+		while (!sess.queue.length) {
+			if (signal?.aborted) return undefined;
+			await new Promise<void>((resolve) => {
+				const done = () => {
+					sess.wake = undefined;
+					signal?.removeEventListener("abort", done);
+					resolve();
+				};
+				sess.wake = done;
+				signal?.addEventListener("abort", done, { once: true });
+			});
+		}
+		return sess.queue.shift();
+	}
+
+	/** Pass on what the program says until the step ends: at a call of pine's tools (`toolUse`), or with its turn. */
+	private async consume(sess: Sess, options: SimpleStreamOptions | undefined, msg: AssistantMessage, out: AssistantMessageEventStream): Promise<void> {
+		const signal = options?.signal;
+		const content = msg.content as any[];
+		out.push({ type: "start", partial: { ...msg } });
+		let open: { kind: "text" | "thinking"; index: number } | undefined;
+		const close = () => {
+			if (!open) return;
+			const block = content[open.index];
+			if (open.kind === "text") out.push({ type: "text_end", contentIndex: open.index, content: block.text, partial: { ...msg } });
+			else out.push({ type: "thinking_end", contentIndex: open.index, content: block.thinking, partial: { ...msg } });
+			open = undefined;
+		};
+		const add = (kind: "text" | "thinking", s: string) => {
+			if (open?.kind !== kind) {
+				close();
+				content.push(kind === "text" ? { type: "text", text: "" } : { type: "thinking", thinking: "" });
+				open = { kind, index: content.length - 1 };
+				out.push({ type: kind === "text" ? "text_start" : "thinking_start", contentIndex: open.index, partial: { ...msg } });
+			}
+			const block = content[open.index];
+			if (kind === "text") block.text += s;
+			else block.thinking += s;
+			out.push({ type: kind === "text" ? "text_delta" : "thinking_delta", contentIndex: open.index, delta: s, partial: { ...msg } });
+		};
+		const finish = (reason: "stop" | "length" | "toolUse") => {
+			close();
+			msg.stopReason = reason;
+			out.push({ type: "done", reason, message: { ...msg } });
+			out.end({ ...msg });
+		};
+		const abort = () => {
+			close();
+			this.cancel(sess);
+			msg.stopReason = "aborted";
+			msg.errorMessage = "Request was aborted";
+			out.push({ type: "error", reason: "aborted", error: { ...msg } });
+			out.end({ ...msg });
+		};
+		const calls: Held[] = [];
+		for (;;) {
+			const ev = calls.length ? (sess.queue.length ? sess.queue.shift() : await this.settle(sess, signal)) : await this.next(sess, signal);
+			if (signal?.aborted) return abort();
+			if (!ev) {
+				if (calls.length) break;
+				continue;
+			}
+			if (ev.t === "text") add("text", ev.s);
+			else if (ev.t === "thought") add("thinking", ev.s);
+			else if (ev.t === "usage") {
+				msg.usage = { ...msg.usage, input: ev.used, totalTokens: ev.used };
+			} else if (ev.t === "call") calls.push(ev.held);
+			else if (ev.t === "end") {
+				// The end of a prompt that was stopped, or of one before the prompt that runs now.
+				if (ev.seq !== sess.seq || ev.seq === sess.cancelled) continue;
+				// Results that came after the program stopped waiting for them: its turn goes on with them.
+				if (sess.late.length && (ev.reason === "end_turn" || ev.reason === "max_turn_requests") && !calls.length) {
+					const late = sess.late.map((text) => ({ type: "text", text }));
+					sess.late = [];
+					this.prompt(sess, late);
+					continue;
+				}
+				if (calls.length) {
+					sess.queue.unshift(ev);
+					break;
+				}
+				sess.prompting = false;
+				if (ev.reason === "end_turn") return finish("stop");
+				if (ev.reason === "max_tokens" || ev.reason === "max_turn_requests") return finish("length");
+				if (ev.reason === "cancelled") return abort();
+				close();
+				// A prompt that failed was not heard: pi's retry sends it again.
+				if (ev.reason === "error" && sess.undo) {
+					Object.assign(sess, sess.undo);
+					this.note(sess);
+				}
+				msg.stopReason = "error";
+				msg.errorMessage = stopText(sess.harness, this.nameOf(sess.harness), ev.reason, ev.error);
+				out.push({ type: "error", reason: "error", error: { ...msg } });
+				out.end({ ...msg });
+				return;
+			}
+		}
+		// The calls it made together end the step together: pi runs them through the gate.
+		close();
+		for (const h of calls) {
+			// One the program stopped waiting for meanwhile still runs: its result goes in a message.
+			if (!h.done) sess.held.set(h.id, h);
+			content.push({ type: "toolCall", id: h.id, name: h.name, arguments: h.args as any });
+			const index = content.length - 1;
+			out.push({ type: "toolcall_start", contentIndex: index, partial: { ...msg } });
+			out.push({ type: "toolcall_end", contentIndex: index, toolCall: { type: "toolCall", id: h.id, name: h.name, arguments: h.args as any }, partial: { ...msg } });
+		}
+		finish("toolUse");
+	}
+
+	/** Wait a moment for more calls that belong to the same turn of the program's: several at once end one step. */
+	private async settle(sess: Sess, signal?: AbortSignal): Promise<Ev | undefined> {
+		if (sess.queue.length) return sess.queue.shift();
+		await new Promise<void>((resolve) => {
+			const t = setTimeout(resolve, 40);
+			sess.wake = () => {
+				clearTimeout(t);
+				sess.wake = undefined;
+				resolve();
+			};
+			signal?.addEventListener("abort", () => sess.wake?.(), { once: true });
+		});
+		sess.wake = undefined;
+		return sess.queue.shift();
+	}
+
+	private answer(sess: Sess, h: Held, r: McpResult): void {
+		sess.held.delete(h.id);
+		this.release(sess, h, r);
+	}
+
+	/** Answer a call once, whichever comes first. */
+	private release(sess: Sess, h: Held, r: McpResult): void {
+		clearTimeout(h.timer);
+		if (h.done) return;
+		h.done = true;
+		h.answer(r);
+	}
+
+	private cancel(sess: Sess): void {
+		const stopped = { content: [{ type: "text" as const, text: "Stopped by the owner." }], isError: true };
+		for (const h of [...sess.held.values()]) this.answer(sess, h, stopped);
+		for (const e of sess.queue) if (e.t === "call") this.release(sess, e.held, stopped);
+		sess.queue = [];
+		sess.released.clear();
+		if (sess.prompting) {
+			sess.cancelled = sess.seq;
+			sess.proc.rpc.notify("session/cancel", { sessionId: sess.id });
+		}
+		sess.late = [];
+	}
+
+	/** Note which session the conversation has and what it heard, in the program's folder in pine's home (not the program's own). */
+	private note(sess: Sess): void {
+		if (!sess.pi || !sess.proc.caps?.agentCapabilities?.sessionCapabilities?.resume) return;
+		try {
+			const notes = readNotes(this.cfg.home, sess.harness);
+			notes[sess.pi] = { session: sess.id, seen: sess.seen, print: sess.print, at: Date.now() };
+			const kept = Object.entries(notes)
+				.sort((a, b) => b[1].at - a[1].at)
+				.slice(0, NOTES_KEPT);
+			const file = notesFile(this.cfg.home, sess.harness);
+			const tmp = `${file}.${process.pid}.tmp`;
+			fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(kept)), { mode: 0o600 });
+			fs.renameSync(tmp, file);
+			if (PER_SESSION_CWD.has(sess.harness)) this.pruneCwds(sess.harness, kept.map(([k]) => k), sess.proc);
+		} catch (e) {
+			this.log.debug(`ACP ${sess.harness}: could not note its session`, errText(e));
+		}
+	}
+
+	/**
+	 * The folder a conversation's session starts in: the program's home, or a folder of its own inside
+	 * it for programs that keep MCP servers per folder (OpenCode), so two conversations never replace
+	 * each other's bridge. Deterministic from `pi` so `session/resume` passes the same folder.
+	 */
+	private sessionCwd(id: string, pi: string): string {
+		const own = harnessHome(this.cfg.home, id);
+		if (!PER_SESSION_CWD.has(id)) return realish(own);
+		const dir = path.join(own, "cwds", cwdKey(pi));
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		return realish(dir);
+	}
+
+	/** Remove empty per-session folders that no kept note and no live session names any more. */
+	private pruneCwds(id: string, keptPi: string[], proc: Proc): void {
+		const root = path.join(harnessHome(this.cfg.home, id), "cwds");
+		if (!fs.existsSync(root)) return;
+		const keep = new Set([...keptPi.map(cwdKey), ...[...proc.sessions.values()].map((s) => cwdKey(s.pi))]);
+		for (const d of fs.readdirSync(root, { withFileTypes: true })) {
+			if (keep.has(d.name) || d.isSymbolicLink() || !d.isDirectory()) continue;
+			try {
+				fs.rmdirSync(path.join(root, d.name));
+			} catch {
+				// Non-empty or already gone: leave it alone.
+			}
+		}
+	}
+
+	private close(sess: Sess): void {
+		this.cancel(sess);
+		sess.proc.sessions.delete(sess.id);
+		if (this.bySess.get(sess.pi) === sess) this.bySess.delete(sess.pi);
+		if (sess.word) this.byWord.delete(sess.word);
+		if (sess.proc.caps?.agentCapabilities?.sessionCapabilities?.close) sess.proc.rpc.request("session/close", { sessionId: sess.id }).catch(() => {});
+		this.idleLater(sess.proc);
+	}
+
+	// --- Processes ---
+
+	private proc(id: string): Promise<Proc> {
+		let p = this.procs.get(id);
+		if (!p) {
+			p = this.start(id);
+			this.procs.set(id, p);
+			p.catch(() => this.procs.delete(id));
+		}
+		return p.then((proc) => {
+			if (!proc.gone) return proc;
+			if (this.procs.get(id) === p) this.procs.delete(id);
+			return this.proc(id);
+		});
+	}
+
+	private async start(id: string): Promise<Proc> {
+		const entry = this.file.harnesses[id];
+		if (!entry) throw new Error(`no ACP program "${id}" is installed`);
+		const own = harnessHome(this.cfg.home, id);
+		fs.mkdirSync(path.join(own, "tmp"), { recursive: true, mode: 0o700 });
+		const argv = [...harnessArgv(this.cfg, id, entry), entry.command, ...(entry.args ?? [])];
+		const child = spawn(argv[0], argv.slice(1), { cwd: own, env: { ...harnessEnv(own, entry), ...plainEnv(id) }, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32" });
+		const log = this.log.child(`acp:${id}`);
+		let err = "";
+		child.stderr?.setEncoding("utf8");
+		child.stderr?.on("data", (s: string) => {
+			err = (err + s).slice(-4000);
+			for (const line of s.split("\n")) if (line.trim()) log.debug(line.slice(0, 400));
+		});
+		const proc = { id, child, sessions: new Map() } as unknown as Proc;
+		proc.rpc = new Rpc(child.stdin!, child.stdout!, (method, params) => this.handle(proc, method, params), log);
+		const gone = (why: string) => {
+			if (proc.gone) return;
+			proc.gone = why;
+			clearTimeout(proc.idle);
+			proc.rpc.close(new Error(`${entry.name} ended: ${why}`));
+			for (const s of [...proc.sessions.values()]) {
+				for (const h of [...s.held.values()]) this.answer(s, h, { content: [{ type: "text", text: "The program ended." }], isError: true });
+				if (s.prompting) this.push(s, { t: "end", seq: s.seq, reason: "error", error: `the program ended (${why})${err ? `: ${err.trim().split("\n").at(-1)?.slice(0, 300)}` : ""}` });
+				if (this.bySess.get(s.pi) === s) this.bySess.delete(s.pi);
+				if (s.word) this.byWord.delete(s.word);
+			}
+			this.forgetProc(proc);
+			log.info(`stopped: ${why}`);
+		};
+		child.on("exit", (code, sig) => gone(sig ? `signal ${sig}` : `exit code ${code}`));
+		child.on("error", (e) => gone(errText(e)));
+		child.stdin?.on("error", () => {});
+		proc.caps = await proc.rpc.request("initialize", {
+			protocolVersion: 1,
+			// No file system and no terminal: the program acts only through pine's tools.
+			// A sign-in in a terminal is one pine runs, by the owner's hand (`pine acp login`): so its methods are listed.
+			// Its notices (a server that did not start, another model it fell back to) come apart from its answer, into pine's log.
+			clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, auth: { terminal: true }, session: { notices: {} } },
+			clientInfo: { name: "pine", title: "pine", version: pineVersion() },
+		});
+		log.info(`started ${entry.name}${entry.version ? ` ${entry.version}` : ""}`);
+		return proc;
+	}
+
+	/** Forget a process, if it is still the one of its program. */
+	private forgetProc(proc: Proc): void {
+		const p = this.procs.get(proc.id);
+		void p?.then(
+			(cur) => {
+				if (cur === proc && this.procs.get(proc.id) === p) this.procs.delete(proc.id);
+			},
+			() => {},
+		);
+	}
+
+	private kill(proc: Proc, why: string): void {
+		if (proc.gone) return;
+		try {
+			if (process.platform !== "win32" && proc.child.pid) process.kill(-proc.child.pid, "SIGTERM");
+			else proc.child.kill("SIGTERM");
+		} catch {
+			proc.child.kill("SIGTERM");
+		}
+		proc.rpc.close(new Error(why));
+	}
+
+	private idleLater(proc: Proc): void {
+		clearTimeout(proc.idle);
+		if ([...proc.sessions.values()].some((s) => s.prompting || s.held.size)) return;
+		const minutes = this.file.idleMinutes ?? 15;
+		proc.idle = setTimeout(() => {
+			if ([...proc.sessions.values()].some((s) => s.prompting || s.held.size)) return;
+			this.forgetProc(proc);
+			this.kill(proc, "idle");
+		}, minutes * 60_000);
+		proc.idle.unref();
+	}
+
+	/** What the program asks of pine. */
+	private async handle(proc: Proc, method: string, params: any): Promise<unknown> {
+		const sess = typeof params?.sessionId === "string" ? proc.sessions.get(params.sessionId) : undefined;
+		if (method === "session/update") {
+			if (sess) this.update(sess, params.update ?? {});
+			return undefined;
+		}
+		if (method === "session/request_permission") {
+			const options: any[] = Array.isArray(params?.options) ? params.options : [];
+			// A program that asks before it calls a tool of an MCP server (Antigravity: "pine_manual") is let through when
+			// the tool is one of pine's: the call comes to the bridge, and pine's gate decides it there.
+			if (sess && pineTool(sess, params?.toolCall?.title)) {
+				const yes = options.find((o) => o?.kind === "allow_once") ?? options.find((o) => o?.kind === "allow_always");
+				return { outcome: yes ? { outcome: "selected", optionId: yes.optionId } : { outcome: "cancelled" } };
+			}
+			// Its own tools are off: whatever it asks to do itself, the answer is no.
+			const no = options.find((o) => o?.kind === "reject_once") ?? options.find((o) => o?.kind === "reject_always");
+			if (sess) this.noteOwn(sess, String(params?.toolCall?.title ?? "a tool of its own"), params?.toolCall?.kind, true);
+			return { outcome: no ? { outcome: "selected", optionId: no.optionId } : { outcome: "cancelled" } };
+		}
+		if (method.startsWith("fs/")) throw notOffered("file system");
+		if (method.startsWith("terminal/")) throw notOffered("terminal");
+		throw notOffered(method);
+	}
+
+	private update(sess: Sess, u: any): void {
+		const text = (c: any) => (c?.type === "text" && typeof c.text === "string" ? c.text : "");
+		switch (u.sessionUpdate) {
+			case "agent_message_chunk":
+				if (text(u.content)) this.push(sess, { t: "text", s: text(u.content) });
+				break;
+			case "agent_thought_chunk":
+				if (text(u.content)) this.push(sess, { t: "thought", s: text(u.content) });
+				break;
+			case "usage_update": {
+				if (typeof u.used === "number") this.push(sess, { t: "usage", used: u.used });
+				const limit = limitOf(u._meta?.["_claude/rateLimit"]);
+				if (limit) this.limits.set(sess.harness, limit);
+				break;
+			}
+			case "config_option_update":
+				this.takeOptions(sess, u.configOptions);
+				break;
+			case "tool_call":
+				if (typeof u.toolCallId === "string") sess.own.set(u.toolCallId, { title: String(u.title ?? "a tool"), kind: u.kind, bridged: sess.bridged });
+				if (u.status === "completed" || u.status === "failed") this.toolDone(sess, u.toolCallId);
+				break;
+			case "tool_call_update":
+				if (u.status === "completed" || u.status === "failed") this.toolDone(sess, u.toolCallId);
+				break;
+			case "notice": {
+				// What the program says about itself, not to the owner: the log has it, the answer does not.
+				const say = [u.title, u.description].filter((t) => typeof t === "string" && t.trim()).join(": ").replace(/[\p{Cc}\p{Cf}]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, 500);
+				if (say) this.log[u.severity === "warning" || u.severity === "error" ? "warn" : "info"](`ACP ${sess.harness} in ${sess.conv.key || "a request of pine's"}: ${say}`);
+				break;
+			}
+		}
+	}
+
+	/** A tool call it announced has ended: one during which no call of pine's tools came was its own. */
+	private toolDone(sess: Sess, toolCallId: unknown): void {
+		const t = typeof toolCallId === "string" ? sess.own.get(toolCallId) : undefined;
+		if (!t) return;
+		sess.own.delete(toolCallId as string);
+		// One of pine's tools that never reached the bridge (the step ended at another call, the program failed it on
+		// its side) ran nothing: it is no tool of its own.
+		if (sess.bridged === t.bridged && !pineTool(sess, t.title)) this.noteOwn(sess, t.title, t.kind, false);
+	}
+
+	/**
+	 * The program used, or asked to use, a tool of its own. It is said in the answer, in pine's words.
+	 * One that may have read something pine cannot see (the web, a command, anything unnamed) marks the
+	 * conversation as having read outside content.
+	 */
+	private noteOwn(sess: Sess, title: string, kind: unknown, refused: boolean): void {
+		const plain = title.replace(/[^\p{L}\p{N} .,:;'"()/_-]/gu, " ").replace(/\s+/g, " ").trim().slice(0, 120) || "a tool";
+		this.log.info(`ACP ${sess.harness}: ${refused ? "refused" : "used"} a tool of its own in ${sess.conv.key || "a request of pine's"}: ${plain} (${String(kind ?? "unnamed")})`);
+		this.push(sess, { t: "text", s: `\n\n[pine: ${this.nameOf(sess.harness)} ${refused ? "asked to use" : "used"} a tool of its own, "${plain}"${refused ? ", and was refused" : ""}.]\n\n` });
+		if (!refused && !["read", "search", "think", "edit", "delete", "move", "switch_mode"].includes(String(kind))) sess.conv.taint(`${this.nameOf(sess.harness)} used a tool of its own ("${plain}")`);
+	}
+
+	// --- The bridge's door ---
+
+	private async bridgeFor(proc: Proc, word: string): Promise<any> {
+		const port = await this.openDoor();
+		const url = `http://127.0.0.1:${port}/mcp/${word}`;
+		if (proc.caps?.agentCapabilities?.mcpCapabilities?.http) return { type: "http", name: "pine", url, headers: [{ name: "Authorization", value: `Bearer ${word}` }] };
+		// A program that starts its MCP servers itself: pine's small relay, which connects to the same door and decides nothing.
+		return { name: "pine", command: process.execPath, args: [path.join(import.meta.dirname, "..", "mcp", `acp-bridge${path.extname(import.meta.filename)}`)], env: [{ name: "PINE_ACP_BRIDGE", value: url }] };
+	}
+
+	private doorReady?: Promise<number>;
+
+	private openDoor(): Promise<number> {
+		if (this.doorReady) return this.doorReady;
+		const server = http.createServer((req, res) => this.serve(req, res));
+		this.door = server;
+		this.doorReady = new Promise<number>((resolve, reject) => {
+			server.once("error", (err) => {
+				if (this.door === server) {
+					this.door = undefined;
+					this.doorReady = undefined;
+					this.doorPort = 0;
+				}
+				reject(err);
+			});
+			server.listen(0, "127.0.0.1", () => {
+				this.doorPort = (server.address() as any).port;
+				server.unref();
+				resolve(this.doorPort);
+			});
+		});
+		return this.doorReady;
+	}
+
+	private serve(req: http.IncomingMessage, res: http.ServerResponse): void {
+		const m = /^\/mcp\/([\w-]+)$/.exec(req.url ?? "");
+		const early = m ? this.early.get(m[1]) : undefined;
+		const sess: Sess | undefined = m ? (this.byWord.get(m[1]) ?? (early ? ({ tools: early } as Sess) : undefined)) : undefined;
+		const word = m?.[1];
+		const auth = String(req.headers.authorization ?? "");
+		// A page in a browser names its origin; the program does not. Its word is in the address, and in the header where it sends one.
+		if (!sess || req.headers.origin || (auth && auth !== `Bearer ${word}`)) {
+			res.writeHead(404).end();
+			return;
+		}
+		if (req.method !== "POST") {
+			res.writeHead(405, { Allow: "POST" }).end();
+			return;
+		}
+		let body = "";
+		req.setEncoding("utf8");
+		req.on("data", (s: string) => {
+			body += s;
+			if (body.length > 16 * 1024 * 1024) req.destroy();
+		});
+		req.on("end", async () => {
+			let msg: any;
+			try {
+				msg = JSON.parse(body);
+			} catch {
+				res.writeHead(400).end();
+				return;
+			}
+			const one = async (m: any) => {
+				const result = await this.mcp(sess, m, req, res).catch((e) => ({ error: { code: -32603, message: errText(e) } }));
+				return m?.id === undefined || m?.id === null ? undefined : { jsonrpc: "2.0", id: m.id, ...result };
+			};
+			const replies = Array.isArray(msg) ? (await Promise.all(msg.map(one))).filter(Boolean) : await one(msg);
+			if (res.writableEnded) return;
+			if (!replies || (Array.isArray(replies) && !replies.length)) {
+				res.writeHead(202).end();
+				return;
+			}
+			res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(replies));
+		});
+	}
+
+	/** MCP, as much of it as the bridge needs: the tools pi declared, and calls that go back through pi. */
+	private async mcp(sess: Sess, m: any, req: http.IncomingMessage, res: http.ServerResponse): Promise<{ result?: unknown; error?: unknown }> {
+		switch (m?.method) {
+			case "initialize":
+				return { result: { protocolVersion: typeof m.params?.protocolVersion === "string" ? m.params.protocolVersion : "2025-06-18", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "pine", version: pineVersion() } } };
+			case "ping":
+				return { result: {} };
+			case "tools/list":
+				return { result: { tools: sess.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: { type: "object", ...(t.parameters as object) } })) } };
+			case "tools/call": {
+				const name = String(m.params?.name ?? "");
+				// Only what pi declared for this conversation: a session's tools are its registration (rule 4).
+				if (!sess.tools.some((t) => t.name === name)) return { result: { content: [{ type: "text", text: `There is no tool "${name}" here.` }], isError: true } };
+				// Listed while its session was being opened: a call waits for the session's turn.
+				if (!sess.proc) return { result: { content: [{ type: "text", text: "The session is not open yet. Call the tool again in your turn." }], isError: true } };
+				const args = m.params?.arguments && typeof m.params.arguments === "object" && !Array.isArray(m.params.arguments) ? m.params.arguments : {};
+				sess.bridged++;
+				const result = await new Promise<McpResult>((resolve) => {
+					const held: Held = { id: `acp_${crypto.randomBytes(9).toString("base64url")}`, name, args, answer: resolve };
+					// Answered a little before the program would give up on it; the result follows in a message.
+					const lateBy = () => {
+						if (held.done) return;
+						sess.held.delete(held.id);
+						sess.released.set(held.id, name);
+						this.release(sess, held, { content: [{ type: "text", text: STILL_RUNNING }] });
+					};
+					held.timer = setTimeout(lateBy, patienceOf(this.file.harnesses[sess.harness]) * 1000);
+					held.timer.unref();
+					// The program gave up on the call (its connection closed): the same.
+					res.once("close", () => {
+						if (!res.writableFinished) lateBy();
+					});
+					this.push(sess, { t: "call", held });
+				});
+				return { result };
+			}
+			default:
+				if (typeof m?.method === "string" && m.method.startsWith("notifications/")) return {};
+				return { error: { code: -32601, message: `pine's bridge has no ${m?.method}` } };
+		}
+	}
+}
+
+// --- Helpers ---
+
+/**
+ * What a session is opened with so that the program is a model and nothing more: none of its own tools, none of the
+ * settings, servers, skills and instructions of the account it is signed in with, and pine's tools declared at once
+ * rather than behind a search of its own. `_meta` is the protocol's room for a program's extensions, and a program that
+ * does not know a key ignores it. These are Claude Agent's (`@agentclientprotocol/claude-agent-acp`): `disableBuiltInTools`,
+ * and `claudeCode.options`, which it hands to Claude Code. `allowedTools` lets pine's tools through without Claude Code
+ * asking pine about them: pine's gate decides each call when it runs it. `antigravity` is Google Antigravity's:
+ * `enabledTools: []` turns every built-in tool of its own off, and `eagerMcpServers` declares pine's tools to the model
+ * rather than behind its `call_mcp_tool`. docs/dev/acp.md, "What the real programs expect".
+ */
+const PLAIN = {
+	_meta: {
+		disableBuiltInTools: true,
+		antigravity: { enabledTools: [], eagerMcpServers: ["pine"] },
+		claudeCode: {
+			options: {
+				tools: [],
+				settingSources: [],
+				strictMcpConfig: true,
+				allowedTools: ["mcp__pine"],
+				env: {
+					ENABLE_TOOL_SEARCH: "false",
+					ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+					CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+					CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+				},
+			},
+		},
+	},
+};
+
+/**
+ * Programs that attach client-supplied MCP servers to the session's `cwd` directory rather than to the
+ * session itself (OpenCode): each conversation gets a directory of its own inside the program's home.
+ */
+const PER_SESSION_CWD = new Set(["opencode", "opencode-v2"]);
+
+const cwdKey = (pi: string) => crypto.createHash("sha256").update(pi).digest("hex").slice(0, 24);
+
+/**
+ * Environment overrides that keep a program as a model and nothing more when it runs as an ACP server
+ * (not during sign-in). OpenCode v2 defaults to allowing all built-in tools and wrapping MCP servers in
+ * Code Mode (`execute`); denying `*` (which removes Code Mode too) and allowing `pine_*` turns its own
+ * tools off and exposes pine's bridge tools directly without touching the owner's `opencode.json`.
+ */
+const OPENCODE_PLAIN_ENV: Record<string, string> = {
+	OPENCODE_CONFIG_CONTENT: JSON.stringify({
+		permissions: [
+			{ action: "*", resource: "*", effect: "deny" },
+			{ action: "pine_*", resource: "*", effect: "allow" },
+		],
+	}),
+};
+
+function plainEnv(id: string): Record<string, string> {
+	return id === "opencode" || id === "opencode-v2" ? OPENCODE_PLAIN_ENV : {};
+}
+
+/** Seconds a call of pine's tools is held before it is answered as still running: a little less than the program waits. */
+export function patienceOf(entry: AcpEntry | undefined): number {
+	const waits = entry?.toolPatienceSec ?? 180;
+	return Math.max(0.05, waits > 60 ? waits - 30 : waits * 0.8);
+}
+
+let version: string | undefined;
+function pineVersion(): string {
+	if (version) return version;
+	try {
+		version = String(JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", "package.json"), "utf8")).version);
+	} catch {
+		version = "0";
+	}
+	return version;
+}
+
+/** The environment of a program: a short list of the owner's, its home as HOME, the registry's fixed values. */
+export function harnessEnv(own: string, entry: AcpEntry): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = {};
+	for (const k of ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "USER", "LOGNAME", "SHELL"]) if (process.env[k] !== undefined) env[k] = process.env[k];
+	env.PATH = [path.dirname(process.execPath), env.PATH].filter(Boolean).join(path.delimiter);
+	env.HOME = own;
+	env.TMPDIR = path.join(own, "tmp");
+	if (process.platform === "darwin") env.CFFIXED_USER_HOME = own;
+	if (process.platform === "linux") {
+		env.XDG_CONFIG_HOME = path.join(own, ".config");
+		env.XDG_DATA_HOME = path.join(own, ".local", "share");
+		env.XDG_CACHE_HOME = path.join(own, ".cache");
+	}
+	for (const [k, v] of Object.entries(entry.env ?? {})) if (/^[A-Z_][A-Z0-9_]*$/.test(k) && typeof v === "string") env[k] = v;
+	return env;
+}
+
+/** Whether a tool call a program announced is one of pine's, by the names programs give an MCP server's tools. */
+function pineTool(sess: Sess, title: unknown): boolean {
+	if (typeof title !== "string") return false;
+	const m = title.match(/^(?:mcp__pine__|pine__|pine_|pine\.|pine\/|pine: ?)([A-Za-z0-9_-]+)$/) ?? title.match(/^([A-Za-z0-9_-]+) \(pine MCP Server\)$/);
+	return Boolean(m && sess.tools.some((t) => t.name === m[1]));
+}
+
+/**
+ * What a program meant when it said "refusal", where that is not a refusal: Antigravity says it when the quota of
+ * the account it is signed in with is used up (its QUOTA_EXHAUSTED), and for nothing else. Said with "quota
+ * exceeded", which pi does not retry.
+ */
+const REFUSAL_MEANS: Record<string, string> = {
+	"antigravity-acp": "quota exceeded. The usage limit of the Google account it is signed in with is used up: try again when it resets.",
+};
+
+/** The error of a turn the program ended without an answer. */
+export function stopText(harness: string, name: string, reason: string, error?: string): string {
+	if (reason === "refusal") return REFUSAL_MEANS[harness] ? `${name} stopped: ${REFUSAL_MEANS[harness]}` : `${name} refused to go on.`;
+	return `${name} stopped: ${error ?? reason}`;
+}
+
+const nonSystem = (messages: Message[]) => messages.filter((m) => m.role !== "system");
+
+/** The roles and times of messages: what changes when a conversation is taken back or branched, and nothing else. */
+function printOf(msgs: Message[]): string {
+	return crypto
+		.createHash("sha256")
+		.update(msgs.map((m) => `${m.role}:${(m as any).timestamp ?? ""}`).join("\n"))
+		.digest("base64url");
+}
+
+function systemText(messages: Message[]): string {
+	return messages
+		.filter((m) => m.role === "system")
+		.map((m: any) => [typeof m.content === "string" ? m.content : (m.content ?? []).map((c: any) => c.text ?? "").join(""), ...Object.values(m.sections ?? {}).filter((s) => typeof s === "string")].join("\n\n"))
+		.join("\n\n")
+		.trim();
+}
+
+function userBlocks(m: Message): any[] {
+	if (m.role !== "user") return [];
+	if (typeof m.content === "string") return m.content ? [{ type: "text", text: m.content }] : [];
+	return m.content.map((c: any) => (c.type === "image" ? { type: "image", data: c.data, mimeType: c.mimeType } : { type: "text", text: String(c.text ?? "") }));
+}
+
+function resultOf(m: Message): McpResult {
+	if (m.role !== "toolResult") return { content: [] };
+	const content = m.content.map((c: any) => (c.type === "image" ? { type: "image" as const, data: String(c.data), mimeType: String(c.mimeType) } : { type: "text" as const, text: String(c.text ?? "") }));
+	return { content: content.length ? content : [{ type: "text", text: "(no output)" }], isError: m.isError };
+}
+
+/** A conversation as text, for a session that takes it up: what was said, and of each tool call its name, never what it returned. */
+export function transcript(msgs: Message[]): string {
+	const out: string[] = [];
+	for (const m of msgs) {
+		if (m.role === "user") out.push(`[user]\n${userBlocks(m).map((b) => (b.type === "text" ? b.text : "[a picture]")).join("\n")}`);
+		else if (m.role === "assistant") {
+			const text = m.content.flatMap((c: any) => (c.type === "text" ? [c.text] : c.type === "toolCall" ? [`(called ${c.name})`] : [])).join("\n");
+			if (text.trim()) out.push(`[you]\n${text}`);
+		}
+	}
+	return out.join("\n\n");
+}
+
+export const _test = { printOf, transcript, systemText };

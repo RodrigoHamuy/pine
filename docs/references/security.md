@@ -42,7 +42,7 @@ message or other outside content):
 | A tool on the agent's `approve` list | runs | asks | asks | asks | asks if it only looks, else refused |
 | Sending something out (not to you) after outside content | asks (bypass is paused) | asks | asks | asks | refused |
 | Its own `MEMORY.md`, `AGENTS.md`, `SOUL.md`, `TOOLS.md`, and the skills in a skill folder of its own, after outside content | runs | runs | asks once per conversation | asks | refused |
-| `CLAUDE.md`, `.pi/`, `.agents/`, a git hook or repository configuration after outside content | file tools refuse, the shell runs | file tools refuse, the shell runs (asks if it names a hook or the configuration) | refused | refused | refused |
+| `CLAUDE.md`, `.pi/`, `.agents/`, a git hook or repository configuration after outside content | asks (bypass is paused); runs when bypass is kept | asks (file tools, and a shell naming a hook or git configuration) | refused | refused | refused |
 | An address on this computer or your network in the browser | runs | asks once per address | asks once per address | asks once per address | refused |
 | Operating your apps (`computer` server) | runs | asks once per app | not available | not available | looking runs (after your yes), acting refused |
 
@@ -65,8 +65,8 @@ agent").
 The conversation works as in `auto` until it is reset. The terminal UI shows "bypass (paused)", and
 the agent is told. To keep bypass, answer "bypass in this one anyway" when you choose bypass in
 such a conversation (until a reset or a mode change), or set
-`"security": { "bypassWhenTainted": true }` (named by `pine check`). Shell commands there then pass
-the guards on instruction files and git settings. The file tools still refuse.
+`"security": { "bypassWhenTainted": true }` (named by `pine check`). Calls there then pass
+the guards on instruction files and git settings without asking.
 
 ### Plan mode
 
@@ -506,10 +506,12 @@ pine deletes by rule only where a file lies and how old it is say so, by setting
 for it. Every such deletion is done by a program in a sandbox that may write in that one folder
 and nowhere else, so a link an agent put there leads nowhere. Nothing an agent says decides it.
 
-A workspace is tidied without a question only where three things meet, and you can switch it off
+A workspace is tidied without a question only where four things meet, and you can switch it off
 for an agent (`cleanup.tidy`: `auto`, `ask`, `off`). The agent itself said the file can go
 (`release_files`, noted by pine under the agent's name, where the agent cannot write, so the main
-agent's word that "it agreed" is never taken for it). The main agent named it (`clean_workspace`,
+agent's word that "it agreed" is never taken for it). Each of your conversations that used the file
+said so too: pine notes which conversation spoke, and one that used the file and has not spoken
+holds it. The main agent named it (`clean_workspace`,
 which refuses a name that is not there, the agent's own files, its skill folders and what the
 agent keeps). And nothing wrote or used it for `cleanup.idleDays`. What goes waits in the
 workspace's trash for `cleanup.trashDays`.
@@ -517,8 +519,9 @@ workspace's trash for `cleanup.trashDays`.
 Outside content cannot widen that. `workspace_files` shows the main agent names, sizes and ages,
 reads no file, and marks its conversation, since a name can come from a page or a mail. When pine
 asks an agent to go through its files, the question is pine's own words and that agent's own file
-names: nothing of the main agent's conversation reaches it. What an agent released in a
-conversation that had read outside content goes only with your yes. With `ask`, every list is put
+names: nothing of the main agent's conversation reaches it. When pine asks one of that agent's
+conversations, it asks a copy of it, which carries the conversation's outside-content mark. What
+an agent released only in a conversation that had read outside content goes only with your yes. With `ask`, every list is put
 to you instead.
 
 Unused is a guess: pine cannot see every read of a file ([cleanup.md](cleanup.md), "How pine knows
@@ -597,6 +600,7 @@ outside content each such task asks you first.
 | The modes without a sandbox | `auto` and `bypass` keep pine's home closed only by reading commands, and after outside content their shell can write instruction files and git hooks ("pine's own files without a sandbox"). Put an agent that reads the web in `safe`. Use `bypass` only for a watched task on an agent that does not |
 | Memory after outside content | In `auto` and `bypass` an agent writes its own instruction files, `MEMORY.md` and the skills of a skill folder unchecked (the main agent also those every agent reads), and in `safe` nothing checks what it writes after your yes. A skill folder is shown to you by name and description when it is added, not by what its skills say. Other agents read the first paragraph of its `AGENTS.md`. Look into these files now and then. Rules that must hold go into `agents/<id>/AGENTS.md` |
 | A model server reads what it is sent | Its operator sees the conversations, and over plain `http` anyone on the path. Use `https` beyond your own network |
+| An ACP program | Another vendor's program, which pine runs as a model when you install one ([acp.md](acp.md)). It sees what any model sees, its vendor gets it, and pine cannot see what it does inside its own loop. Its own tools are refused and its sandbox keeps it from your files and pine's, but it reaches the network. Your plan's terms decide whether you may use it this way |
 | Worktrees without a sandbox | Kept apart only by where their tools start |
 | Bad answers and approval fatigue | An injected page can make an agent tell you something false, and an approval shows the action, not honest reasoning. Approving without reading makes the questions worthless |
 | Your own MCP servers, extensions and source types | They run unsandboxed: a server that can delete mail does so when asked. Mark it `"approve": "tainted"` or `"always"`. An extension runs inside pine itself and can read everything pine reads, your keys included: nobody at pine has read the ones you install ([extensions.md](extensions.md)) |

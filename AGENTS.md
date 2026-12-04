@@ -159,6 +159,13 @@ src/
   login.ts          `pine login`: pi's sign-in flows, stored in <home>/auth.json
   models.ts         pi's model runtime on pine's home; fills a "$NAME" key in models.json from .env;
                     model servers of the owner's own: asking one what it serves, adding and removing it
+  acp.ts            Agent Client Protocol: another vendor's agent program (Antigravity, Gemini CLI, Claude Code,
+                    Codex) as a provider of pi's (`acp-<id>`). Its process in a sandbox of its own (`harnessRoots`),
+                    a session per conversation, the bridge that lists pine's tools to it over MCP and ends pi's
+                    step at each call (`AcpHost`), the conversation told again as text to a new session (after a
+                    restart, undo, a branch). Rule 18
+  acp-install.ts    installing from the ACP Registry (checked), removing, the program's own sign-in, for `pine acp`
+                    and the control API; `OFFERED` is what pine offers
   mcp-config.ts     add/remove/list MCP servers in the files; runs pi's `mcp` CLI for state and OAuth sign-in
   tui/              terminal UI: app.ts (tabs, commands, rendering), client.ts (API + event stream), run.ts
                     (this home's daemon, or with `--ssh` another machine's through src/remote.ts),
@@ -176,6 +183,8 @@ src/
                     terminal UI, and `unfolded` for a place that folds nothing)
   dev/claude-model.ts   OpenAI-compatible server backed by `claude -p` (development only)
 mcp/                bundled MCP servers (separate processes): web, browser, commands, computer; lib.ts is what they share
+                    (acp-bridge.ts is not a server: the relay an ACP program that starts its MCP servers itself runs,
+                    to the bridge's door on the loopback; it decides nothing)
                     (chrome.ts is not a server: the host the owner's own browser starts for pine's extension, which
                     Playwright's server connects to as it connects to the Pine app's browser host)
                     (computer.cs and computer-linux.py are computer.ts's helpers on Windows and on Linux with X11)
@@ -413,7 +422,8 @@ These are invariants. A change that breaks one needs a test that shows why it is
    Without a sandbox (`live.variant()` is `open` or `open-restricted`, and the session's
    `jail` is an empty prefix) the same tools run as they are. pine's home and pine's code stay
    closed all the same, by `checkPath` and `pineOwn` (rule 1); after outside content the file
-   tools refuse what is read as instructions, and nothing looks at the shell (rule 5).
+   tools ask the owner as a critical action before writing what is read as instructions or a
+   repository's hooks and configuration, and nothing looks at ordinary shell commands (rule 5).
    App control (`mcp/computer.ts`) is the same reach by another road: it acts in the owner's
    apps, outside any sandbox. So it follows the modes without a sandbox and adds nothing to
    them: `computerSession()` gives the server only to an agent in `auto` or `bypass` mode, in
@@ -1078,15 +1088,24 @@ These are invariants. A change that breaks one needs a test that shows why it is
    without following a link, since every agent there has the owner's account already. An agent that is
    working is left alone.
    What else lies in a workspace only the agent knows the use of. Nobody is there to be asked when pine
-   tidies, so what stands in for the owner's yes is the owner's setting (`cleanup.tidy`) and three things
-   that pine itself checks, in `planClean`: the agent said the file can go, the main agent named it, and
-   nothing wrote or used it for `idleDays`. Keep all three, and keep each where it is:
+   tidies, so what stands in for the owner's yes is the owner's setting (`cleanup.tidy`) and four things
+   that pine itself checks, in `planClean`: the agent said the file can go, every conversation of the
+   owner's that used it said so too, the main agent named it, and nothing wrote or used it for `idleDays`.
+   Keep all four, and keep each where it is:
    - The agent's word is `release_files`, noted by pine under the agent's name (kv `verdict:`, which
      `eraseAgent` and `renameAgent` carry) where the agent cannot write. It is registered in the owner's
      conversations only, never for a run started from outside or a sub-agent, and what was said in a
      conversation that had read outside content is noted as that and never goes without the owner. The
      main agent's telling that "the agent agreed" is never taken for it, and no tool lets the main agent
      release another agent's files.
+   - A conversation's word is the same `release_files`, noted with the conversation that spoke (`by` of a
+     release; `waitingOn`): said there, or in a copy of it that pine asks (`workspace_files` with `ask`).
+     The copy is a one-off run (`_t`, `TaskMeta.copyOf`) that begins with a copy of the conversation's
+     file (`branchFile` into its own folder; the conversation's file is only read), carries the
+     conversation's outside-content mark, and leaves nothing in the conversation or in the owner's list.
+     A conversation that used the file after it spoke holds it again. A release said only after outside
+     content does not take the place of one that was not; it counts as that conversation not holding the
+     file. What outside content started (`~u`) is not asked and holds a file only by a recent use.
    - The main agent's word is `clean_workspace`: its alone, class `setup`. A name that is not there is
      refused whole (a list written from memory does not pass), and so are the agent's own files, its skill
      folders (`ownIn`), what is in the trash and what the agent keeps. With `tidy` "ask", or `ask` on the
@@ -1095,8 +1114,8 @@ These are invariants. A change that breaks one needs a test that shows why it is
      (`Size.read`, which can only show a use, never the lack of one) and the agent's last naming of the
      file in its own tool calls and answers of the conversations that are kept (`doings`: never what a
      tool returned or what the agent was told). The review itself is no use (`REVIEW_TOOLS`, and what the
-     run that released it did, from that run's start: `reviewOf`); a use before that run counts, however
-     shortly before. A file changed or used after its release is released no more, and one its memory,
+     run that released it did, from that run's start: `reviewOf` for reads, `namingOf` for what that
+     conversation itself wrote); a use before that run counts, however shortly before. A file changed or used after its release is released no more, and one its memory,
      instructions or a schedule names stays. A released folder is checked file by file (`planClean`), so
      that a folder its instructions name as the place to write keeps its new files and loses its old.
    What is taken is moved into the workspace's `.trash`, where it lay, for `trashDays`: that and the
@@ -1129,6 +1148,23 @@ These are invariants. A change that breaks one needs a test that shows why it is
    working in the same repository: no rule touches it, it is only listed, and the owner's own hand
    settles it (`removeOrphan`). `test/cleanup.test.ts` fails without each of these.
 
+18. **An ACP program is the owner's choice, and it acts only through pine.** Another vendor's agent
+   program (`src/acp.ts`), run as the model of an agent, is installed, signed in and removed only by
+   the owner's hand (`pine acp`, the control API: `src/acp-install.ts`), never by a tool, from the
+   registry entry pine checked (its sha256 before anything is unpacked; an npm package with its
+   scripts off unless the owner said so), into `<home>/acp/<id>/`, which no agent writes; what runs
+   is what `<home>/acp/acp.json` names, which only that hand writes. It runs behind `sandboxArgv()`
+   in every mode, with roots of its own (`harnessRoots`): its install folder read, its home
+   (`<home>/acp/<id>/home`) written, the network on, nothing else of pine's home and no agent's
+   workspace. pine offers it no file system and no terminal and refuses every permission it asks
+   for. What it may call is the bridge of its session, which lists the tools pi declared for that
+   conversation (`getCurrentTools` of the request) and runs none of them: a call ends the step,
+   and pi runs it through `tool_call` in `coreExtension` like any model's. A tool call of its own
+   that pine did not cause is said in the answer, and marks the conversation unless its kind only
+   looks or edits (which the sandbox holds to its own home). Its sign-in stays in its home and pine
+   never reads it. The bridge's door is on the loopback, answers only the word of a session, and
+   refuses a request that names an `Origin`. `test/acp.test.ts` fails without each of these.
+
 ## pi behaviours pine depends on
 
 The baseline suite found these; each has a mitigation in the code. Re-check them when you
@@ -1145,6 +1181,7 @@ upgrade pi (`npm run baseline`, then `npm test`).
 | bash ends a command at its timeout (`killProcessTree` in its `exec`) and cannot let go of one that is running: it owns the process and the pipes its output comes through | a command for the background never goes through pi's tool: `Programs.start` runs it, and the timeout message tells the agent to start it that way (`TIMEOUT_HINT`) |
 | `AGENTS.md` is read once, and `session.reload()` to read it again starts every extension anew, which stops the session's MCP servers (the browser the owner sees among them) | in the owner's conversations `steady()` reads the files itself at every request and `refresh()` does not reload; a run started from outside is reloaded when a file's mtime changed |
 | pi looks for instruction files in the working folder and the folders above it | `agentsFilesOverride` ignores what pi found and hands it `instructionFiles()`: the owner's `agents/<id>/AGENTS.md`, the agent's own `AGENTS.md`, `SOUL.md`, `TOOLS.md`, `MEMORY.md` (`WORKSPACE_FILES` in `src/config.ts`) and the home's `AGENTS.md`, `TOOLS.md` and `USER.md` (`SHARED_FILES`) |
+| A provider's `streamSimple` is handed `options.sessionId` (the session file's id) and `onPayload`, which only a provider that calls it runs | `src/acp.ts` finds the conversation by `sessionId` and never calls `onPayload`: `steady()`, `slotted()` and the families' rewrite do not apply to an ACP program, which is handed pi's system prompt and the tools pi declared |
 | `prompt()` resolves on model failure | `execute()` inspects the last assistant message |
 | A session opened from its file stands at the last entry written; `branch()` moves it in memory only | `rewind()` in `undo.ts` works on the closed session and appends an entry of pine's own (`pine-undo`, no message) at the place it went back to |
 | A session writes each entry to its file by path (`appendFileSync`), the path kept in its session manager's `sessionDir` and `sessionFile` | renaming a conversation while it works (`renameNow` in `agents.ts`) moves the folder and points those two at it; `test/rename-busy.test.ts` fails when pi writes to the old folder |

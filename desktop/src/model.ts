@@ -10,6 +10,7 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { toast } from "@/components/ui/toast";
 import { type AgentInfo, api, type Notice, type Approval, type AskedQuestion, type Conversation, type GoalInfo, type SwarmInfo, type GroupList, media, type WorktreeInfo, type WorktreeMade, type BoardBrief, type PineEvent, type Program, type Quota, type Stats, type Task, type Todo, type TranscriptEntry } from "./api.ts";
 import { bridge, type ChromeLayout, type Prefs, type ServiceState, type Update, type WindowDraft, type WindowLayout, type WindowTabRef, type WindowWidths } from "./bridge.ts";
+import { isCodeView, isNonChatTab, type ActiveTabRef, type CodeViewName, type DockItem, type NonChatTab } from "../electron/window-layout.ts";
 import { addPrinted, baseName, childKind, errText, eventBody, isGoalRound, learnHome, localAddress, MODES, oneLine, plural, short, shortcut, type Speed, speedOf, speedText, taskSummary, tilde, took, undoLines } from "./text.ts";
 import { runnable } from "./runnable.ts";
 import { type QuoteSource, type SentQuote, withQuotes } from "../../src/quotes.ts";
@@ -20,7 +21,7 @@ import { computerWord, deviceWord, homeScreenKeeps, httpService, isPaired, machi
 import { applyLook, cleanLook, type ThemeEntry } from "./theme.ts";
 import * as dock from "./dock.ts";
 import { STANDING_WEIGHT, type Standing } from "./standing.ts";
-import { activity, activityFirst, type AgentBody, agentBody, shownOrder, agentOrder, compareBy, DEFAULT_SORT, defaultGroupBy, isSort, type Sort, conversationKey, isPinned, type AutomationLists, type AutomationSection, automationSections, type ConversationSection, conversationSections, dayOf, worktreeKey, DEFAULT_LENS, LENSES, type Entry, FILTERS, type Filter, type FolderView, folderView, freshLensViews, GROUP_BY, type GroupBy, groupByOf, inScope, isLens, type Lens, type LensView, mostStanding, passes, projectKey, toggledIn, WOKE_SHOWN, wokeTargets, woken } from "./lenses.ts";
+import { activity, activityFirst, type AgentBody, agentBody, bodyRows, shownOrder, agentOrder, compareBy, DEFAULT_SORT, defaultGroupBy, isSort, type Sort, conversationKey, isPinned, type AutomationLists, type AutomationSection, automationSections, type ConversationSection, conversationSections, dayOf, DEFAULT_LENS, LENSES, type Entry, FILTERS, type Filter, type FolderView, folderView, freshLensViews, GROUP_BY, type GroupBy, groupByOf, inScope, isLens, type Lens, type LensView, mostStanding, passes, projectKey, toggledIn, viewKey, viewKeyAgent, viewKeyLens, WOKE_SHOWN, wokeTargets, woken } from "./lenses.ts";
 
 /** The reasoning levels, each with what it means for the answer. */
 export const REASONING_ABOUT: Record<string, string> = { off: "answers at once", minimal: "a moment of thought", low: "thinks briefly", medium: "thinks it through", high: "thinks long", xhigh: "thinks very long", max: "as long as the model can" };
@@ -121,7 +122,6 @@ export type { Bookmark, QuoteSource, SentQuote };
  * (`truncate` in the daemon), so a long one, which quotes make common, is compared by its beginning.
  */
 const ownMessage = (prompt: unknown, sent: string) => String(prompt ?? "").startsWith(sent.slice(0, 2000));
-/** Why the agent's own conversation is never put into a group: it heads the list of its conversations. */
 const NO_GROUP_FOR_OWN = "The agent's own conversation is in no group: it stays at the top of the list, with what was branched from it.";
 
 export interface Quote extends SentQuote {
@@ -161,7 +161,7 @@ const pineNote = (label: unknown, body: unknown): Omit<Of<"event">, "id" | "v"> 
 /** The same as one text, quotes as markdown: for a title, a search, an export. */
 const ownerSaid = (t: Task) => (t.meta?.quotes?.length ? t.prompt : (t.meta?.body ?? t.prompt));
 
-export type CodeView = "agent" | "files" | "changes" | "turn" | "output" | "running" | "board" | "terminal" | "browser";
+export type CodeView = CodeViewName;
 
 /** The two panes a window has besides its tabs: the side panel (of the conversation last in front, the browser among
  *  its parts) and the view of all of pine (which needs no conversation). */
@@ -170,8 +170,25 @@ export type Beside = "code" | "view";
 /** The items of the layout (dock.ts) that are those panes; every other item is a tab's id. */
 export const PANE: Record<Beside, string> = { code: "@code", view: "@view" };
 export const paneOf = (item: string): Beside | undefined => (item === PANE.code ? "code" : item === PANE.view ? "view" : undefined);
-/** An item of the layout as it is kept with the window: a conversation by its name, or a pane. */
-export type DockItem = { agent: string; session: string } | Beside;
+export type { DockItem };
+
+/** Collects any non-chat tabs ("settings", "files", "events", "manual") present in a saved dock tree or activeItem. */
+function nonChatTabsIn(kept: unknown, activeItem?: ActiveTabRef): NonChatTab[] {
+	const out: NonChatTab[] = [];
+	const seen = new Set<NonChatTab>();
+	const add = (item: unknown) => {
+		if (isNonChatTab(item) && !seen.has(item)) (seen.add(item), out.push(item));
+	};
+	const walk = (node: unknown, depth = 0) => {
+		if (!node || typeof node !== "object" || Array.isArray(node) || depth > 24) return;
+		const r = node as Record<string, unknown>;
+		if (r.kind === "group" && Array.isArray(r.items)) for (const item of r.items) add(item);
+		else if (r.kind === "split" && Array.isArray(r.children)) for (const child of r.children) walk(child, depth + 1);
+	};
+	walk(kept);
+	add(activeItem);
+	return out;
+}
 /** The share of the window a pane takes when it opens at the right. */
 const CODE_SHARE = 0.36;
 const VIEW_SHARE = 0.3;
@@ -255,8 +272,8 @@ export class Tab extends Model {
 	swarm?: SwarmInfo;
 	folder?: string;
 	workspace?: string;
-	/** The worktree it works in, if it has one: its branch and what it was made from. */
-	worktree?: { branch: string; base: string };
+	/** The worktree it works in, if it has one: its branch, base, checkout path, and parent repository. */
+	worktree?: { branch: string; base: string; path: string; repo: string };
 	programs: Program[] = [];
 	/** Whether `programs` has been read once, so an empty list is told apart from one not read yet. */
 	programsRead = false;
@@ -416,21 +433,40 @@ interface SideView {
 	shown?: string[];
 }
 
-/** The lens views a window starts with: for each lens the group-by and the filters that were kept, where the lens has them. */
-function storedLensViews(kept: SideView | undefined): Record<Lens, LensView> {
+/** The lens views a window starts with: for each lens (and each single agent's view of it) the group-by, sort and filters that were kept, where the lens has them. */
+function storedLensViews(kept: SideView | undefined): Record<string, LensView> {
 	const views = freshLensViews();
-	for (const lens of LENSES) {
-		const group = kept?.grouped?.[lens];
-		const filters = (kept?.filtered?.[lens] ?? []).filter((f): f is Filter => (FILTERS[lens] as readonly string[]).includes(f));
-		const [by, way, then] = (kept?.sorted?.[lens] ?? "").split(":");
+	const keys = new Set<string>([...LENSES, ...Object.keys(kept?.grouped ?? {}), ...Object.keys(kept?.sorted ?? {}), ...Object.keys(kept?.filtered ?? {})]);
+	for (const key of keys) {
+		const lens = viewKeyLens(key);
+		if (!lens) continue;
+		const group = kept?.grouped?.[key];
+		const filters = (kept?.filtered?.[key] ?? []).filter((f): f is Filter => (FILTERS[lens] as readonly string[]).includes(f));
+		const [by, way, then] = (kept?.sorted?.[key] ?? "").split(":");
 		const sort = { by, up: way === "up", ...(by === "custom" && then ? { then } : {}) };
-		views[lens] = { ...((GROUP_BY[lens] as readonly unknown[]).includes(group) ? { group: group as GroupBy } : {}), ...(isSort(sort) ? { sort } : {}), filters };
+		const view: LensView = { ...((GROUP_BY[lens] as readonly unknown[]).includes(group) ? { group: group as GroupBy } : {}), ...(isSort(sort) ? { sort } : {}), filters };
+		if (isLens(key) || view.group || view.sort || view.filters.length) views[key] = view;
 	}
 	return views;
 }
 
+/** Parse a JSON value from localStorage safely, falling back when missing or malformed. */
+function localJson<T>(key: string, fallback: T, valid: (v: unknown) => v is T): T {
+	try {
+		const raw = localStorage.getItem(key);
+		if (!raw) return fallback;
+		const parsed: unknown = JSON.parse(raw);
+		return valid(parsed) ? parsed : fallback;
+	} catch {
+		return fallback;
+	}
+}
+const isPlainObject = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
+const isStringRecord = (v: unknown): v is Record<string, string> => isPlainObject(v) && Object.values(v).every((x) => typeof x === "string");
+
 /** What a page outside the app (the web client, the phone) kept of the side bar's view. */
-const storedSideView = (): SideView => JSON.parse(localStorage.getItem("pine.sideView") ?? "{}") as SideView;
+const storedSideView = (): SideView => localJson("pine.sideView", {} as SideView, (v): v is SideView => isPlainObject(v));
 
 /** The app as a whole. */
 export class Store extends Model {
@@ -524,13 +560,13 @@ export class Store extends Model {
 	/** The agents the side bar shows (none means all of them), shared across every lens, kept with the window. */
 	scope: string[] = [...(storedSideView().shown ?? [])];
 	/** Each lens's group-by and filters (`LensView`), kept with the window like the agents shown: the side bar comes back as it was left. */
-	lensViews: Record<Lens, LensView> = storedLensViews(storedSideView());
+	lensViews: Record<string, LensView> = storedLensViews(storedSideView());
 	/** The agent whose name or color is being changed in the side bar: on its own line where it has one, else at the picker (`agentLineShown`). */
 	editingAgent?: { id: string; what: "rename" | "color" };
 	/** Pinned projects and worktrees, by folder ("project:<folder>", "worktree:<path>"). */
-	lensPins = new Set<string>(JSON.parse(localStorage.getItem("pine.lensPins") ?? "[]"));
+	lensPins = new Set<string>(localJson("pine.lensPins", [] as string[], isStringArray));
 	/** The names the owner gave folders in the side bar, by folder; a folder without one goes by its own name (`projectName`). */
-	projectNames = new Map<string, string>(Object.entries(JSON.parse(localStorage.getItem("pine.projectNames") ?? "{}") as Record<string, string>));
+	projectNames = new Map<string, string>(Object.entries(localJson("pine.projectNames", {} as Record<string, string>, isStringRecord)));
 	/** Project folder waiting to be scrolled into view in the list by folder. */
 	pendingProjectReveal?: string;
 	/** True while the native folder picker is open. */
@@ -552,11 +588,16 @@ export class Store extends Model {
 	/** A conversation that is to open with something looked for in it. */
 	pendingFind?: { key: string; query: string };
 	/** Groups of conversations folded away in the side bar ("agent:group:name"). */
-	folded = new Set<string>(JSON.parse(localStorage.getItem("pine.folded") ?? "[]"));
+	folded = new Set<string>(localJson("pine.folded", [] as string[], isStringArray));
 	/** Whether the side bar shows as a column in a wide window. Kept like its width, so that it is after a restart as it was left. */
 	sidebar = localStorage.getItem("pine.sidebar") !== "hidden";
 	/** Which part of the side panel is in front (its files, the browser, the terminal...). */
 	codeView: CodeView = "files";
+	/** Open file path in the Files view per conversation key ("agent:session") or "home" for the Files tab. */
+	codeFiles = new Map<string, string>();
+	/** Saved scroll positions in CSS pixels ("sidebar", "chat:<agent>:<session>", "file:<at>:<path>"). */
+	scrolls = new Map<string, number>();
+	private layoutSoon?: ReturnType<typeof setTimeout>;
 	/**
 	 * How the window's tabs and panes are arranged in a wide window: groups of tabs side by side and one above another
 	 * (dock.ts). Its items are tabs' ids and the panes (`PANE`). Kept with the window, for the next start.
@@ -723,6 +764,18 @@ export class Store extends Model {
 			this.lensViews = storedLensViews(chrome);
 			this.scope = [...(chrome.shown ?? [])];
 			this.lens = storedLens(chrome.lens);
+			if (chrome.codeView && isCodeView(chrome.codeView)) this.codeView = chrome.codeView;
+		}
+		if (first.windowLayout) {
+			if (first.windowLayout.codeFiles) this.codeFiles = new Map(Object.entries(first.windowLayout.codeFiles));
+			if (first.windowLayout.scroll) this.scrolls = new Map(Object.entries(first.windowLayout.scroll));
+			if (first.windowLayout.settings?.section) this.section = first.windowLayout.settings.section;
+			if (first.windowLayout.settings?.agent) this.settingsAgent = first.windowLayout.settings.agent;
+		}
+		if (typeof window !== "undefined") {
+			window.addEventListener("pagehide", () => {
+				if (this.layoutSoon) this.saveTabs();
+			});
 		}
 		// Whether the event stream is up: a page loaded anew is not told it by an event.
 		this.connected = first.connected === true;
@@ -764,7 +817,7 @@ export class Store extends Model {
 	 */
 	async showInBrowser(tab: Tab, url: string): Promise<void> {
 		const before = { open: this.isOpen("code"), view: this.codeView };
-		this.codeView = "browser";
+		this.setCodeView("browser");
 		this.open("code");
 		this.touch();
 		const state = await api.browserOpen(tab.agent, tab.session, url).catch(() => undefined);
@@ -775,7 +828,7 @@ export class Store extends Model {
 			return this.touch();
 		}
 		// Put back as it was: the side panel closed if it was, and on the part it showed.
-		this.codeView = before.view;
+		this.setCodeView(before.view);
 		if (!before.open) this.close("code");
 		this.flash("This conversation has no browser, so the address opened in your own browser.", "muted", 6000);
 		this.touch();
@@ -803,17 +856,24 @@ export class Store extends Model {
 
 	/**
 	 * Remove an agent, after asking how: with everything it has, or with its folder kept. The
-	 * settings page and the side bar's agent picker both come here. Says whether it is gone.
+	 * settings page, the side bar's agent picker, and removing a non-main agent's initial conversation
+	 * all come here. Says whether it is gone.
 	 */
-	async removeAgent(id: string): Promise<boolean> {
+	async removeAgent(id: string, options?: { fromMainSession?: boolean }): Promise<boolean> {
 		const d = await this.attempt(() => api.agentDetail(id));
 		if (!d) return false;
 		if (d.main) return this.flash("The main agent administers pine and cannot be removed."), false;
+		const fromMain = options?.fromMainSession === true;
 		const how = await this.pick({
-			title: `Remove the agent ${id}?`,
+			title: fromMain ? `Remove ${id}'s main conversation and the agent ${id}?` : `Remove the agent ${id}?`,
 			items: [
-				{ value: "erase", label: "Remove the agent and everything it owns", about: `the agent's ${plural(d.holdings.conversations.length, "conversation")}, sources, schedules, servers, skills and folder. This cannot be undone`, tone: "bad" },
-				{ value: "keep", label: "Remove the agent but keep the folder", about: "the folder is moved to removed/ in pine's home" },
+				{
+					value: "erase",
+					label: "Remove the agent and everything it owns",
+					about: `${fromMain ? "Removing this conversation removes the agent itself, along with " : ""}the agent's ${plural(d.holdings.conversations.length, "conversation")}, sources, schedules, servers, skills and folder. This cannot be undone`,
+					tone: "bad",
+				},
+				{ value: "keep", label: "Remove the agent but keep the folder", about: `${fromMain ? "Removing this conversation removes the agent; " : ""}the folder is moved to removed/ in pine's home` },
 				{ value: "no", label: "Cancel" },
 			],
 		});
@@ -825,9 +885,13 @@ export class Store extends Model {
 		this.agents = await this.askAgents().catch(() => this.agents);
 		this.tabs = this.tabs.filter((t) => t.agent !== id || t.kind === "events");
 		if (this.active?.agent === id) this.active = this.tabs[0];
+		if (this.settingsAgent === id) this.settingsAgent = undefined;
+		for (const key of [...this.codeFiles.keys()]) if (key.startsWith(`${id}:`)) this.codeFiles.delete(key);
+		for (const key of [...this.scrolls.keys()]) if (key.startsWith(`chat:${id}:`) || key.startsWith(`file:${id}:`)) this.scrolls.delete(key);
 		this.scope = this.scope.filter((x) => x !== id);
+		this.dropAgentViews((agent) => agent === id);
 		this.keepSideView();
-		this.syncDock();
+		this.saveTabs();
 		if (!this.tabs.length && this.agents[0]) await this.openTab((this.agents.find((a) => a.main) ?? this.agents[0]).id, "main", false);
 		this.conversations.delete(id);
 		this.touch();
@@ -846,12 +910,22 @@ export class Store extends Model {
 		if (!done) return false;
 		const moved = (key: string) => (key === from ? to : key.startsWith(`${from}:`) ? `${to}${key.slice(from.length)}` : /^section:[a-z]+:agent:/.test(key) && key.endsWith(`:agent:${from}`) ? `${key.slice(0, -from.length)}${to}` : key);
 		for (const t of this.tabs) if (t.kind === "chat" && t.agent === from) ((t.agent = to), t.touch());
-		for (const map of [this.conversations, this.groups, this.placed, this.taints, this.sessionModes, this.busy, this.ended, this.titles] as Array<Map<string, unknown>>) {
+		for (const map of [this.conversations, this.groups, this.placed, this.taints, this.sessionModes, this.busy, this.ended, this.titles, this.codeFiles] as Array<Map<string, unknown>>) {
 			for (const [key, value] of [...map]) {
 				if (moved(key) === key) continue;
 				map.delete(key);
 				map.set(moved(key), value);
 			}
+		}
+		for (const [key, value] of [...this.scrolls]) {
+			const next = key.startsWith(`chat:${from}:`)
+				? `chat:${to}${key.slice(5 + from.length)}`
+				: key.startsWith(`file:${from}:`)
+					? `file:${to}${key.slice(5 + from.length)}`
+					: key;
+			if (next === key) continue;
+			this.scrolls.delete(key);
+			this.scrolls.set(next, value);
 		}
 		for (const set of [this.pins, this.folded]) for (const key of [...set]) if (moved(key) !== key) set.delete(key), set.add(moved(key));
 		if (typeof bridge.windowLayout !== "function") localStorage.setItem("pine.folded", JSON.stringify([...this.folded]));
@@ -859,6 +933,7 @@ export class Store extends Model {
 		// Renamed here first, so that the side bar finds the agent it shows under its new name before the daemon's list comes.
 		this.agents = this.agents.map((a) => (a.id === from ? { ...a, id: to } : a));
 		this.scope = this.scope.map((x) => (x === from ? to : x));
+		this.renameAgentViews(from, to);
 		this.keepSideView();
 		this.saveTabs();
 		this.agents = await this.askAgents().catch(() => this.agents);
@@ -1179,8 +1254,13 @@ export class Store extends Model {
 		await this.load();
 	}
 
+	/** Monotonic epoch incremented on environment reset/load so stale async loads cannot overwrite a newer environment. */
+	private loadEpoch = 0;
+
 	/** What the page knew of the pine it used, let go of when it uses another. */
 	private forgetPine(): void {
+		this.loadEpoch++;
+		this.loadingHost = undefined;
 		this.opened = false;
 		this.agents = [];
 		this.tabs = [];
@@ -1189,8 +1269,8 @@ export class Store extends Model {
 		this.focus = undefined;
 		this.chatLast = undefined;
 		this.scope = [];
-		// The grouping the owner chose is theirs, whatever pine the window shows; the filters were for the last one's list.
-		this.lensViews = Object.fromEntries(LENSES.map((lens) => [lens, { group: this.lensViews[lens].group, filters: [] }])) as unknown as Record<Lens, LensView>;
+		// The All-agents grouping the owner chose is theirs, whatever pine the window shows; per-agent views and filters belonged to the last pine.
+		this.lensViews = Object.fromEntries(LENSES.map((lens) => [lens, { group: this.lensViews[lens]?.group, filters: [] }]));
 		this.pendingProjectReveal = undefined;
 		this.keepSideView();
 		this.conversations = new Map();
@@ -1213,6 +1293,9 @@ export class Store extends Model {
 		this.asked = new Set();
 		this.pendingFind = undefined;
 		this.settingsAgent = undefined;
+		this.codeFiles.clear();
+		this.scrolls.clear();
+		if (this.layoutSoon) ((clearTimeout(this.layoutSoon)), (this.layoutSoon = undefined));
 		this.browser = undefined;
 		this.notices = [];
 		for (const t of this.timers) clearInterval(t);
@@ -1303,18 +1386,22 @@ export class Store extends Model {
 		const envKey = this.service.host ?? "";
 		if (this.loadingHost === envKey) return;
 		this.loadingHost = envKey;
+		const epoch = ++this.loadEpoch;
 		try {
-			await this.loadInner();
+			await this.loadInner(epoch);
 		} finally {
-			if (this.loadingHost === envKey) this.loadingHost = undefined;
+			if (this.loadingHost === envKey && this.loadEpoch === epoch) this.loadingHost = undefined;
 		}
 	}
 
-	private async loadInner(): Promise<void> {
+	private async loadInner(epoch: number): Promise<void> {
 		try {
-			this.agents = await this.askAgents();
+			const agents = await this.askAgents();
+			if (epoch !== this.loadEpoch) return;
+			this.agents = agents;
 			this.scopeToAgents();
 		} catch (e) {
+			if (epoch !== this.loadEpoch) return;
 			// Said in the gate, which would otherwise wait for agents that are not coming. Once the page is open
 			// (the same pine started again) the gate is not shown, so it is said where the owner is too.
 			this.loadError = errText(e);
@@ -1359,6 +1446,7 @@ export class Store extends Model {
 		/** How the tabs were arranged, where that was kept; else which panes were open. */
 		let kept: unknown;
 		let panes = { code: false, view: this.chromeView };
+		let restoredEvents: Tab | undefined;
 		// The window shows once the agents and the tabs are known: the tabs are filled behind it, the one in front first.
 		// Each fill reads its own conversation and writes its own tab only, so the others are filled side by side.
 		this.restoring = true;
@@ -1376,17 +1464,40 @@ export class Store extends Model {
 				} else {
 					await this.openTab(first.id, "main", false, false);
 				}
+				if (epoch !== this.loadEpoch) return;
 				this.activate(this.tabs[0]);
 				panes = { code: false, view: false };
 			} else if (initialLayout) {
+				if (initialLayout.codeView && isCodeView(initialLayout.codeView)) this.codeView = initialLayout.codeView;
+				if (initialLayout.codeFiles) this.codeFiles = new Map(Object.entries(initialLayout.codeFiles));
+				if (initialLayout.scroll) this.scrolls = new Map(Object.entries(initialLayout.scroll));
+				if (initialLayout.settings?.section) this.section = initialLayout.settings.section;
+				this.settingsAgent = initialLayout.settings?.agent && this.agents.some((a) => a.id === initialLayout.settings?.agent) ? initialLayout.settings.agent : undefined;
 				const again = initialLayout.tabs.filter((t) => this.agents.some((a) => a.id === t.agent));
-				if (again.length) {
-					for (const t of again) await this.openTab(t.agent, t.session, false, false);
-					const chats = this.tabs.filter((t) => t.kind === "chat");
-					this.activate(chats[Math.min(initialLayout.active, chats.length - 1)] ?? this.tabs[0]);
-				} else if (!initialLayout.noTab) {
+				for (const t of again) {
+					await this.openTab(t.agent, t.session, false, false);
+					if (epoch !== this.loadEpoch) return;
+				}
+				for (const kind of nonChatTabsIn(initialLayout.dock, initialLayout.activeItem)) {
+					if (this.tabs.some((t) => t.kind === kind)) continue;
+					const tab = new Tab(kind, kind, "");
+					tab.loaded = true;
+					this.tabs.push(tab);
+					if (kind === "events") restoredEvents = tab;
+				}
+				if (!this.tabs.length && !initialLayout.noTab) {
 					await this.openTab(first.id, "main", false, false);
-					this.activate(this.tabs[0]);
+					if (epoch !== this.loadEpoch) return;
+				}
+				if (this.tabs.length) {
+					const chats = this.tabs.filter((t) => t.kind === "chat");
+					const wanted = initialLayout.activeItem;
+					const frontTab = wanted
+						? isNonChatTab(wanted)
+							? this.tabs.find((t) => t.kind === wanted)
+							: this.tabs.find((t) => t.kind === "chat" && t.agent === wanted.agent && t.session === wanted.session)
+						: undefined;
+					this.activate(frontTab ?? chats[Math.min(initialLayout.active, Math.max(0, chats.length - 1))] ?? this.tabs[0]);
 				}
 				kept = initialLayout.dock;
 				panes = { code: initialLayout.code === true, view: initialLayout.view === true };
@@ -1395,25 +1506,42 @@ export class Store extends Model {
 				panes = { code: false, view: false };
 			} else {
 				const saved = await api.tabs().catch(() => ({ tabs: [] as Array<{ agent: string; session: string }>, active: 0, code: false }));
+				if (epoch !== this.loadEpoch) return;
+				// The page of the web client and the mobile app keeps its arrangement itself: the daemon keeps the tabs.
+				if (typeof bridge.windowLayout !== "function") kept = localDock();
 				const again = saved.tabs.filter((t) => this.agents.some((a) => a.id === t.agent));
-				if (!again.length) await this.openTab(first.id, "main", false, false);
-				for (const t of again) await this.openTab(t.agent, t.session, false, false);
+				for (const t of again) {
+					await this.openTab(t.agent, t.session, false, false);
+					if (epoch !== this.loadEpoch) return;
+				}
+				for (const kind of nonChatTabsIn(kept)) {
+					if (this.tabs.some((t) => t.kind === kind)) continue;
+					const tab = new Tab(kind, kind, "");
+					tab.loaded = true;
+					this.tabs.push(tab);
+					if (kind === "events") restoredEvents = tab;
+				}
+				if (!this.tabs.length) await this.openTab(first.id, "main", false, false);
+				if (epoch !== this.loadEpoch) return;
 				const chats = this.tabs.filter((t) => t.kind === "chat");
 				this.activate(chats[again.length ? Math.min(saved.active, chats.length - 1) : 0] ?? this.tabs[0]);
 				panes.code = saved.code === true;
-				// The page of the web client and the mobile app keeps its arrangement itself: the daemon keeps the tabs.
-				if (typeof bridge.windowLayout !== "function") kept = localDock();
 			}
 		} finally {
-			this.restoring = false;
-			this.opened = true;
+			if (epoch === this.loadEpoch) {
+				this.restoring = false;
+				this.opened = true;
+			}
 		}
+		if (epoch !== this.loadEpoch) return;
 		this.arrange(kept, panes);
 		this.saveTabs();
+		if (restoredEvents) void this.fillEvents(restoredEvents);
 		const front = this.active as Tab | undefined;
 		const rest = this.tabs.filter((t) => t !== front && t.kind === "chat");
 		void (async () => {
 			if (front?.kind === "chat") await this.fill(front);
+			if (epoch !== this.loadEpoch) return;
 			await Promise.all(rest.map((t) => this.fill(t)));
 		})();
 		void this.refreshTaints();
@@ -1557,24 +1685,45 @@ export class Store extends Model {
 	}
 
 	/**
-	 * What a conversation is called. One the owner or an agent named keeps its name; one that was
-	 * only started (its name is a stamp like "s1x2y3z") is called by how it began.
+	 * What a conversation is called. One the owner named keeps its name; an unnamed conversation
+	 * (whether `main`, a folder conversation, or a new `s…` conversation) is called by how it began.
 	 */
-	titleOf(agent: string, session: string): string {
-		if (session === "main") return "main conversation";
+	titleOf(agent: string, session: string, seen?: Set<string>): string {
+		const conv = this.conversations.get(agent)?.find((c) => c.session === session);
+		if (conv?.name) return conv.name;
 		if (session === SETUP && this.agent(agent)?.main) return "Onboarding";
-		const named = this.conversations.get(agent)?.find((c) => c.session === session)?.name;
-		if (named) return named;
 		// A branch of a conversation that has no name of its own is called after that one's title.
+		const from = conv?.branch?.from;
+		if (from && from !== session && !seen?.has(session)) {
+			const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			const m = new RegExp(`^${escaped}-branch(?:-(\\d+))?$`).exec(session);
+			if (m) {
+				const next = new Set(seen);
+				next.add(session);
+				return `${this.titleOf(agent, from, next)} · branch${m[1] ? ` ${m[1]}` : ""}`;
+			}
+		}
 		const branch = /^(s[0-9a-z]{6,10})-branch(?:-(\d+))?$/.exec(session);
-		if (branch) return `${this.titleOf(agent, branch[1])} · branch${branch[2] ? ` ${branch[2]}` : ""}`;
-		if (!/^s[0-9a-z]{6,10}$/.test(session)) return session;
-		return this.titles.get(`${agent}:${session}`) ?? "new conversation";
+		if (branch && !seen?.has(session)) {
+			const next = new Set(seen);
+			next.add(session);
+			return `${this.titleOf(agent, branch[1], next)} · branch${branch[2] ? ` ${branch[2]}` : ""}`;
+		}
+		if (session === "main") return conv?.topic || this.titles.get(`${agent}:main`) || "main";
+		if (/^s[0-9a-z]{6,10}$/.test(session)) return conv?.topic || this.titles.get(`${agent}:${session}`) || "new conversation";
+		return session;
 	}
 
-	/** Whether a conversation's title is known: one called by how it began is not, until what was said is loaded. */
+	/** Whether a conversation has a title of its own (explicit name or first-prompt topic): used for tab labels of `main`. */
+	hasTitle(agent: string, session: string): boolean {
+		if (session !== "main") return true;
+		const conv = this.conversations.get(agent)?.find((c) => c.session === "main");
+		return Boolean(conv?.name || conv?.topic || this.titles.has(`${agent}:main`));
+	}
+
+	/** Whether a conversation's title is known: one called by how it began is not, until conversations or history are loaded. */
 	titleKnown(agent: string, session: string): boolean {
-		if (this.titled || session === "main" || this.conversations.get(agent)?.some((c) => c.session === session && c.name)) return true;
+		if (this.titled || session === "main" || this.conversations.has(agent) || this.titles.has(`${agent}:${session}`)) return true;
 		const branch = /^(s[0-9a-z]{6,10})-branch(?:-(\d+))?$/.exec(session);
 		if (branch) return this.titleKnown(agent, branch[1]);
 		return !/^s[0-9a-z]{6,10}$/.test(session);
@@ -1643,14 +1792,27 @@ export class Store extends Model {
 		this.touch();
 	}
 
-	private patchLens(lens: Lens, patch: Partial<LensView>): void {
-		this.lensViews = { ...this.lensViews, [lens]: { ...this.lensViews[lens], ...patch } };
+	/** The view (group-by, sort, filters) for a lens and scope: each single agent keeps its own apart from All agents. */
+	lensView(lens: Lens = this.lens, scope: string[] = this.scope): LensView {
+		return this.lensViews[viewKey(lens, scope)] ?? { filters: [] };
+	}
+
+	private patchLens(lens: Lens, patch: Partial<LensView>, scope: string[] = this.scope): void {
+		const key = viewKey(lens, scope);
+		const next: LensView = { ...(this.lensViews[key] ?? { filters: [] }), ...patch };
+		const empty = !next.group && !next.sort && next.filters.length === 0;
+		if (empty && !isLens(key)) {
+			const { [key]: _, ...rest } = this.lensViews;
+			this.lensViews = rest;
+		} else {
+			this.lensViews = { ...this.lensViews, [key]: next };
+		}
 		if ("filters" in patch) this.selected = new Set();
 		this.keepSideView();
 		this.touch();
 	}
 
-	/** The agents the side bar shows across every lens (all of them for an empty list): the picker's "All agents", or one agent alone for a click on its row. Each lens's chosen group-by stays. */
+	/** The agents the side bar shows across every lens (all of them for an empty list): the picker's "All agents", or one agent alone for a click on its row. Each agent keeps its own view. */
 	setScope(scope: string[]): void {
 		this.scope = [...new Set(scope)];
 		// What is selected is what the owner sees: a list that shows other things has nothing selected.
@@ -1664,24 +1826,25 @@ export class Store extends Model {
 		this.setScope(toggledIn(this.scope, agent));
 	}
 
-	/** The owner's group-by for a lens: it sticks, whatever the scope becomes. */
+	/** The owner's group-by for a lens in the current scope (picking the current scope's default returns it to default). */
 	setGroupBy(group: GroupBy, lens: Lens = this.lens): void {
 		if (!(GROUP_BY[lens] as readonly GroupBy[]).includes(group)) return;
-		this.patchLens(lens, { group });
+		this.patchLens(lens, { group: group === defaultGroupBy(lens, this.scope) ? undefined : group });
 	}
 
 	/** The order of the Agents lens's list: one for every grouping, the last used first until the owner chooses. */
 	sort(): Sort {
-		const sort = this.lensViews.all.sort ?? DEFAULT_SORT;
+		const sort = this.lensView("all").sort ?? DEFAULT_SORT;
 		return sort.by === "custom" && this.groupBy("all") !== "agent" ? { by: sort.then ?? "last", up: sort.up } : sort;
 	}
 
 	/** The owner's order for the list: what it is by, which way, or both. */
 	setSort(to: Partial<Sort>): void {
-		const now = this.lensViews.all.sort ?? DEFAULT_SORT;
+		const now = this.lensView("all").sort ?? DEFAULT_SORT;
 		const by = to.by ?? now.by;
 		const then = by !== "custom" ? undefined : now.by === "custom" ? now.then : now.by;
-		this.patchLens("all", { sort: { by, up: to.up ?? now.up, ...(then ? { then } : {}) } });
+		const next = { by, up: to.up ?? now.up, ...(then ? { then } : {}) };
+		this.patchLens("all", { sort: next.by === DEFAULT_SORT.by && next.up === DEFAULT_SORT.up ? undefined : next });
 	}
 
 	/** The list as a window first shows it: grouped and ordered by default, no filter. The agents shown stay. */
@@ -1691,9 +1854,9 @@ export class Store extends Model {
 
 	/** Whether a lens's list is grouped, ordered and filtered as a window first shows it. */
 	viewAtDefault(lens: Lens = this.lens): boolean {
-		const view = this.lensViews[lens];
+		const view = this.lensView(lens);
 		const sort = lens === "all" ? this.sort() : (view.sort ?? DEFAULT_SORT);
-		return this.groupBy(lens) === defaultGroupBy(lens) && view.filters.length === 0 && sort.by === DEFAULT_SORT.by && sort.up === DEFAULT_SORT.up;
+		return this.groupBy(lens) === defaultGroupBy(lens, this.scope) && view.filters.length === 0 && sort.by === DEFAULT_SORT.by && sort.up === DEFAULT_SORT.up;
 	}
 
 	/** The side bar's order for conversations across agents, by when each was last used or by its title. */
@@ -1703,9 +1866,10 @@ export class Store extends Model {
 
 	/** How the side bar's list is shown, as it is kept with the window: what the owner chose, and nothing for what is at its default. */
 	private sideView(): SideView {
-		const grouped = Object.fromEntries(LENSES.flatMap((lens) => (this.lensViews[lens].group ? [[lens, this.lensViews[lens].group as string]] : [])));
-		const filtered = Object.fromEntries(LENSES.flatMap((lens) => (this.lensViews[lens].filters.length ? [[lens, [...this.lensViews[lens].filters]]] : [])));
-		const sorted = Object.fromEntries(LENSES.flatMap((lens) => { const sort = this.lensViews[lens].sort; return sort ? [[lens, `${sort.by}:${sort.up ? "up" : "down"}${sort.by === "custom" && sort.then ? `:${sort.then}` : ""}`]] : []; }));
+		const entries = Object.entries(this.lensViews);
+		const grouped = Object.fromEntries(entries.flatMap(([key, view]) => (view.group ? [[key, view.group as string]] : [])));
+		const filtered = Object.fromEntries(entries.flatMap(([key, view]) => (view.filters.length ? [[key, [...view.filters]]] : [])));
+		const sorted = Object.fromEntries(entries.flatMap(([key, view]) => (view.sort ? [[key, `${view.sort.by}:${view.sort.up ? "up" : "down"}${view.sort.by === "custom" && view.sort.then ? `:${view.sort.then}` : ""}`]] : [])));
 		return { ...(Object.keys(grouped).length ? { grouped } : {}), ...(Object.keys(sorted).length ? { sorted } : {}), ...(Object.keys(filtered).length ? { filtered } : {}), ...(this.scope.length ? { shown: [...this.scope] } : {}) };
 	}
 
@@ -1715,22 +1879,50 @@ export class Store extends Model {
 		this.reportLayout();
 	}
 
+	/** Drops per-agent lens views matching `gone`. Returns whether anything was removed. */
+	private dropAgentViews(gone: (agent: string) => boolean): boolean {
+		let changed = false;
+		const next: Record<string, LensView> = {};
+		for (const [key, view] of Object.entries(this.lensViews)) {
+			const agent = viewKeyAgent(key);
+			if (agent && gone(agent)) {
+				changed = true;
+				continue;
+			}
+			next[key] = view;
+		}
+		if (changed) this.lensViews = next;
+		return changed;
+	}
+
+	/** Moves an agent's per-agent lens views when the agent is renamed. */
+	private renameAgentViews(from: string, to: string): void {
+		const next: Record<string, LensView> = {};
+		for (const [key, view] of Object.entries(this.lensViews)) {
+			const agent = viewKeyAgent(key);
+			const lens = viewKeyLens(key);
+			next[agent === from && lens ? `${lens}:${to}` : key] = view;
+		}
+		this.lensViews = next;
+	}
+
 	/** An agent that is no more is not shown: after the agents were asked for, and at a start, where the window may have kept one. */
 	private scopeToAgents(): void {
 		const live = this.scope.filter((id) => this.agents.some((a) => a.id === id));
-		if (live.length === this.scope.length) return;
+		const prunedViews = this.agents.length > 0 && this.dropAgentViews((id) => !this.agents.some((a) => a.id === id));
+		if (live.length === this.scope.length && !prunedViews) return;
 		this.scope = live;
 		this.keepSideView();
 	}
 
 	/** The group-by a lens draws with now (`groupByOf`). */
 	groupBy(lens: Lens = this.lens): GroupBy {
-		return groupByOf(lens, this.scope, this.lensViews[lens].group);
+		return groupByOf(lens, this.scope, this.lensView(lens).group);
 	}
 
 	toggleLensFilter(filter: Filter, lens: Lens = this.lens): void {
 		if (!(FILTERS[lens] as readonly Filter[]).includes(filter)) return;
-		const on = this.lensViews[lens].filters;
+		const on = this.lensView(lens).filters;
 		this.patchLens(lens, { filters: on.includes(filter) ? on.filter((f) => f !== filter) : [...on, filter] });
 	}
 
@@ -1791,7 +1983,7 @@ export class Store extends Model {
 
 	/** Whether a conversation passes a lens's filters. */
 	private passesFilters(lens: Lens, agent: string, c: Conversation): boolean {
-		return passes(this.lensViews[lens].filters, c.pinned, this.standing(agent, [c.session]));
+		return passes(this.lensView(lens).filters, c.pinned, this.standing(agent, [c.session]));
 	}
 
 	/** What a lens's row calls for. */
@@ -1822,20 +2014,21 @@ export class Store extends Model {
 			if (t.kind !== "chat" || t.agent !== id) continue;
 			const at = rows.findIndex((c) => c.session === t.session);
 			// A conversation a tab shows and nothing was said in yet: not in the daemon's list, or there without a time. It is as new as its tab.
-			if (at < 0) rows.push({ session: t.session, tasks: 0, last: t.createdAt, pinned: this.pins.has(t.key), open: true, group: this.placed.get(`${id}:${t.session}`), ...(t.folder ? { folder: t.folder } : {}) });
-			else if (!rows[at].tasks && t.session !== "main") rows[at] = { ...rows[at], last: rows[at].last || t.createdAt, pinned: rows[at].pinned || this.pins.has(t.key), open: true };
+			if (at < 0) rows.push({ session: t.session, tasks: 0, last: t.createdAt, pinned: this.pins.has(t.key), open: true, group: this.placed.get(`${id}:${t.session}`), ...(t.folder ? { folder: t.folder } : {}), ...(t.worktree ? { worktree: t.worktree } : {}) });
+			else if (!rows[at].tasks) rows[at] = { ...rows[at], last: rows[at].last || (t.session === "main" ? 0 : t.createdAt), pinned: rows[at].pinned || this.pins.has(t.key), open: true, ...(!rows[at].folder && t.folder ? { folder: t.folder } : {}), ...(!rows[at].worktree && t.worktree ? { worktree: t.worktree } : {}) };
 		}
 		return rows;
 	}
 
 	/**
-	 * The one conversation of an agent that has no other and no group to put one into: its own. In the list by agent
-	 * such an agent is one line, which is that conversation, with nothing to fold. Whatever the filters: they decide
-	 * whether the line shows, not what it is.
+	 * The one conversation of an agent that has no other, no group, and no title/messages/pin/folder yet. In the list
+	 * by agent such an agent is one line, which is that conversation, with nothing to fold. Once anything is said in it
+	 * (or it is renamed, pinned, or given a folder), the conversation shows on its own row under the agent.
 	 */
 	soleConversation(id: string): Conversation | undefined {
 		const rows = this.agentRows(id);
-		return rows.length === 1 && !(this.groups.get(id)?.groups.length) ? rows[0] : undefined;
+		const only = rows[0];
+		return rows.length === 1 && only.session === "main" && !only.tasks && !only.name && !only.topic && !only.folder && !only.pinned && !this.titles.has(`${id}:main`) && !(this.groups.get(id)?.groups.length) ? only : undefined;
 	}
 
 	/**
@@ -1844,7 +2037,7 @@ export class Store extends Model {
 	 */
 	agentBody(id: string): AgentBody {
 		const rows = this.agentRows(id);
-		const filtered = this.lensViews.all.filters.length > 0;
+		const filtered = this.lensView("all").filters.length > 0;
 		return agentBody(rows, this.groups.get(id) ?? { order: "recent", groups: [] }, (session) => this.titleOf(id, session), filtered ? (c) => this.passesFilters("all", id, c) : undefined, this.sort());
 	}
 
@@ -1887,6 +2080,47 @@ export class Store extends Model {
 		await this.refreshConversations(agent);
 	}
 
+	private pinnedIn(agent: string, a: Arrangement): string[] {
+		const pinned = new Set(this.agentRows(agent).filter(isPinned).map((c) => c.session));
+		return a.layout.flatMap((x) => ("session" in x ? [x.session] : (a.within[x.group] ?? []))).filter((s) => pinned.has(s));
+	}
+
+	pinPlace(agent: string, sessions: string[], target: string, below: boolean): { what: OrderItem[]; into: string | null; before: OrderItem | null } | "still" | undefined {
+		if (sessions.includes(target)) return "still";
+		const shown = shownOrder(this.agentBody(agent));
+		const listOf = (s: string) => (shown.layout.some((x) => sameItem(x, { session: s })) ? null : Object.keys(shown.within).find((g) => shown.within[g].includes(s)));
+		const lists = sessions.map(listOf);
+		const into = lists[0];
+		const there = listOf(target);
+		if (into === undefined || there === undefined || lists.some((l) => l !== into) || (there !== into && into !== null)) return undefined;
+		const items: OrderItem[] = into === null ? shown.layout : (shown.within[into] ?? []).map((session) => ({ session }));
+		const mark: OrderItem = there === into ? { session: target } : { group: there as string };
+		const order = this.pinnedIn(agent, shown);
+		const what = [...sessions].sort((x, y) => order.indexOf(x) - order.indexOf(y)).map((session) => ({ session }));
+		let at = items.findIndex((x) => sameItem(x, mark)) + (below ? 1 : 0);
+		while (at < items.length && what.some((w) => sameItem(w, items[at]))) at++;
+		const before = items[at] ?? null;
+		const next = this.orderAfter(agent, what, into, before);
+		if (!next) return "still";
+		const seq = this.pinnedIn(agent, next);
+		const ends = what.map((w) => (w as { session: string }).session);
+		const lands = below ? seq[seq.indexOf(target) + 1] === ends[0] : seq[seq.indexOf(target) - 1] === ends.at(-1);
+		return lands ? { what, into, before } : undefined;
+	}
+
+	pinStepOf(agent: string, session: string, by: -1 | 1): { what: OrderItem[]; into: string | null; before: OrderItem | null } | undefined {
+		const order = this.pinnedIn(agent, shownOrder(this.agentBody(agent)));
+		const at = order.indexOf(session);
+		const next = at < 0 ? undefined : order[at + by];
+		const place = next === undefined ? undefined : this.pinPlace(agent, [session], next, by > 0);
+		return typeof place === "object" ? place : undefined;
+	}
+
+	async pinStep(agent: string, session: string, by: -1 | 1): Promise<void> {
+		const place = this.pinStepOf(agent, session, by);
+		if (place) await this.reorder(agent, place.what, place.into, place.before);
+	}
+
 	stepOf(agent: string, item: OrderItem, list: string | null, by: -1 | 1): { before: OrderItem | null } | undefined {
 		const shown = shownOrder(this.agentBody(agent));
 		const items: OrderItem[] = list === null ? shown.layout : (shown.within[list] ?? []).map((session) => ({ session }));
@@ -1922,7 +2156,12 @@ export class Store extends Model {
 		for (const e of this.scopedEntries()) add(e.agent, e.c);
 		// A pinned conversation nothing was said in yet is no entry of the lists by time, and is kept here all the same.
 		for (const a of this.scopedAgents()) for (const c of this.conversations.get(a.id) ?? []) add(a.id, c);
-		return [...found.values()].filter((e) => this.passesFilters("all", e.agent, e.c)).sort(this.entryOrder());
+		const kept = [...found.values()].filter((e) => this.passesFilters("all", e.agent, e.c));
+		if (this.sort().by !== "custom") return kept.sort(this.entryOrder());
+		const agents = this.scopedAgents().map((a) => a.id);
+		const places = new Map(agents.flatMap((id) => bodyRows(this.agentBody(id)).map((r, i): [string, number] => [conversationKey(id, r.c.session), i])));
+		const place = (e: Entry) => places.get(conversationKey(e.agent, e.c.session)) ?? Number.MAX_SAFE_INTEGER;
+		return kept.sort((x, y) => agents.indexOf(x.agent) - agents.indexOf(y.agent) || place(x) - place(y));
 	}
 
 	/** What a folder is called in the side bar: the name the owner gave it, else its own. */
@@ -1948,7 +2187,7 @@ export class Store extends Model {
 
 	/** The Agents lens by folder, for the scope and its filters: projects with their worktrees, then what works in no folder. */
 	folderView(): FolderView {
-		return folderView(this.scopedEntries(), { filters: this.lensViews.all.filters, standing: (e) => this.entryStanding(e), pins: this.lensPins, sort: this.sort(), titleOf: (e) => this.titleOf(e.agent, e.c.session), nameOf: (folder) => this.projectName(folder) });
+		return folderView(this.scopedEntries(), { filters: this.lensView("all").filters, standing: (e) => this.entryStanding(e), pins: this.lensPins, sort: this.sort(), titleOf: (e) => this.titleOf(e.agent, e.c.session), nameOf: (folder) => this.projectName(folder) });
 	}
 
 	/** Whether the Agents lens shows no rows (`empty`), and whether it also has nothing before filters (`unfilteredEmpty`). */
@@ -1957,7 +2196,7 @@ export class Store extends Model {
 		const group = this.groupBy("all");
 		const byFolder = group === "folder" ? this.folderView() : undefined;
 		const empty = this.pinnedEntries().length === 0 && (byFolder ? byFolder.projects.length + byFolder.loose.length === 0 : this.conversationSections().length === 0);
-		const unfilteredEmpty = this.lensViews.all.filters.length === 0 ? empty : group === "agent" ? this.scopedAgents().length === 0 : this.scopedEntries().length === 0;
+		const unfilteredEmpty = this.lensView("all").filters.length === 0 ? empty : group === "agent" ? this.scopedAgents().length === 0 : this.scopedEntries().length === 0;
 		return { empty, unfilteredEmpty };
 	}
 
@@ -1984,7 +2223,7 @@ export class Store extends Model {
 
 	/** The Automations lens's sections for the scope, its group-by and its filters, and the conversations they woke last (in scope). */
 	automationSections(lists: AutomationLists): { sections: AutomationSection[]; woke: Entry[] } {
-		const view = this.lensViews.automations;
+		const view = this.lensView("automations");
 		const sections = automationSections(this.groupBy("automations"), lists, { scope: this.scope, order: this.scopedAgents().map((a) => a.id), filters: view.filters, main: this.mainId() });
 		const woke = woken(wokeTargets(lists, this.agents.map((a) => a.id)), this.scopedEntries()).slice(0, WOKE_SHOWN);
 		return { sections, woke };
@@ -2002,7 +2241,7 @@ export class Store extends Model {
 	showProject(folder: string): void {
 		this.sidebar = true;
 		this.scope = [];
-		this.lensViews = { ...this.lensViews, all: { group: "folder", filters: [] } };
+		this.lensViews = { ...this.lensViews, all: { ...this.lensView("all", []), group: "folder", filters: [] } };
 		this.keepSideView();
 		this.folded.delete(sectionFold("all", projectKey(folder)));
 		this.pendingProjectReveal = folder;
@@ -2343,7 +2582,7 @@ export class Store extends Model {
 
 	/** Where there is no model to choose from yet: the way to Settings › Models, in place of an empty list. */
 	async connectModel(): Promise<void> {
-		const go = await this.pick({ title: "Connect a model first", items: [{ value: "models", label: "Settings › Models", about: "Sign in to a subscription or add your own model server." }] });
+		const go = await this.pick({ title: "Connect a model first", items: [{ value: "models", label: "Settings › Models", about: "Sign in to a subscription, install an agent CLI, or add your own model server." }] });
 		if (go) this.openSettings("models");
 	}
 
@@ -2575,37 +2814,48 @@ export class Store extends Model {
 	async removeSelected(): Promise<void> {
 		const entries = this.selectedEntries();
 		if (!entries.length) return;
-		const own = entries.filter((e) => e.c.session === "main").map((e) => e.agent);
+		const own = entries.filter((e) => e.c.session === "main");
+		const others = entries.filter((e) => e.c.session !== "main");
 		if (entries.length === 1 && own.length) {
-			const sure = await this.pick({ title: `Start ${own[0]}'s own conversation over?`, items: [{ value: "yes", label: "Forget it and start fresh", about: "An agent always has its own conversation, so it is not removed: this deletes its messages, the permissions you gave the agent there, the goal and its own subscriptions.", tone: "bad" }, { value: "no", label: "Cancel" }] });
+			const agent = own[0].agent;
+			if (!this.agent(agent)?.main) {
+				if (await this.removeAgent(agent, { fromMainSession: true })) this.clearSelection();
+				return;
+			}
+			const sure = await this.pick({ title: `Start ${agent}'s conversation over?`, items: [{ value: "yes", label: "Forget it and start fresh", about: "The main agent administers pine and cannot be removed: this deletes its messages, the permissions you gave it there, the goal and its own subscriptions.", tone: "bad" }, { value: "no", label: "Cancel" }] });
 			if (sure !== "yes") return;
-		} else if (entries.length === 1) {
-			const [{ agent, c }] = entries;
+			if (await this.attempt(() => api.reset(agent, "main"))) {
+				const tab = this.tabs.find((t) => t.kind === "chat" && t.agent === agent && t.session === "main");
+				if (tab) this.freshen(tab);
+				this.flash(`Started ${agent}'s conversation over.`, "muted", 4000);
+				void this.refreshConversations(agent);
+			}
+			this.clearSelection();
+			return;
+		}
+		if (!others.length) {
+			this.flash("Remove an agent's main conversation one at a time, since removing it removes the agent.");
+			return;
+		}
+		if (others.length === 1 && !own.length) {
+			const [{ agent, c }] = others;
 			const sure = await this.pick({ title: `Remove the conversation ${this.titleOf(agent, c.session)} with ${agent}?`, items: [{ value: "yes", label: "Remove permanently", about: "This deletes the messages, the permissions you gave the agent here, the conversation's subscriptions, and anything set up only for this conversation.", tone: "bad" }, { value: "no", label: "Cancel" }] });
 			if (sure !== "yes") return;
 		} else {
-			const names = entries.map((e) => this.titleOf(e.agent, e.c.session));
-			const sure = await this.pick({ title: `Remove ${entries.length} conversations permanently?`, items: [{ value: "yes", label: `Remove ${entries.length} conversations permanently`, about: `${names.slice(0, 8).join(", ")}${names.length > 8 ? ` and ${names.length - 8} more` : ""}: the messages, the permissions you gave the agents there, and anything set up only for these conversations are deleted. This cannot be undone.${own.length ? ` ${own.join(", ")}'s own conversation is not removed but started over: an agent always has one.` : ""}`, tone: "bad" }, { value: "no", label: "Cancel" }] });
+			const names = others.map((e) => this.titleOf(e.agent, e.c.session));
+			const skipped = own.length ? ` Skipped ${own.map((e) => `${e.agent}'s main`).join(", ")} (remove those one at a time, since removing them removes the agent).` : "";
+			const sure = await this.pick({ title: `Remove ${plural(others.length, "conversation")} permanently?`, items: [{ value: "yes", label: `Remove ${plural(others.length, "conversation")} permanently`, about: `${names.slice(0, 8).join(", ")}${names.length > 8 ? ` and ${names.length - 8} more` : ""}: the messages, the permissions you gave the agents there, and anything set up only for these conversations are deleted. This cannot be undone.${skipped}`, tone: "bad" }, { value: "no", label: "Cancel" }] });
 			if (sure !== "yes") return;
 		}
 		let gone = 0;
-		let fresh = 0;
-		for (const { agent, c } of entries) {
-			// An agent's own conversation is the agent itself: removed, it is there again, empty.
-			if (c.session === "main") {
-				if (!(await this.attempt(() => api.reset(agent, "main")))) continue;
-				const tab = this.tabs.find((t) => t.kind === "chat" && t.agent === agent && t.session === "main");
-				if (tab) this.freshen(tab);
-				fresh++;
-				continue;
-			}
+		for (const { agent, c } of others) {
 			if (!(await this.attempt(() => api.removeSession(agent, c.session)))) continue;
 			this.dropTabs(agent, c.session);
 			gone++;
 		}
 		this.clearSelection();
-		if (gone || fresh) this.flash([gone ? `Removed ${plural(gone, "conversation")}` : "", fresh ? `started ${plural(fresh, "agent")}' own over` : ""].filter(Boolean).join(", ").replace(/^s/, "S") + ".", "muted", 4000);
-		for (const agent of new Set(entries.map((e) => e.agent))) void this.refreshConversations(agent);
+		if (gone) this.flash(`Removed ${plural(gone, "conversation")}.${own.length ? " Main conversations were skipped." : ""}`, "muted", 4000);
+		for (const agent of new Set(others.map((e) => e.agent))) void this.refreshConversations(agent);
 	}
 
 	/**
@@ -2661,7 +2911,7 @@ export class Store extends Model {
 	/** Pins or unpins several conversations (the selection; what was dropped on Pinned). */
 	async pinMany(items: Array<{ agent: string; session: string }>, pinned: boolean): Promise<void> {
 		for (const { agent, session } of items) {
-			if (session === "main" || !(await this.attempt(() => api.pinSession(agent, session, pinned)))) continue;
+			if (!(await this.attempt(() => api.pinSession(agent, session, pinned)))) continue;
 			if (pinned) this.pins.add(`${agent}:${session}`);
 			else this.pins.delete(`${agent}:${session}`);
 		}
@@ -2724,7 +2974,7 @@ export class Store extends Model {
 			group === "agent"
 				? [section(`agent:${agent}`), ...(c?.group ? [`${agent}:group:${c.group}`] : [])]
 				: group === "folder"
-					? [section(folder ? projectKey(folder) : "no-folder"), ...(c?.worktree ? [section(worktreeKey(c.worktree.path))] : [])]
+					? [section(folder ? projectKey(folder) : "no-folder")]
 					: group === "time"
 						? [section(dayOf(c?.last ?? 0, Date.now()))]
 						: [];
@@ -2739,9 +2989,82 @@ export class Store extends Model {
 	/** The last save of the tabs, so that what needs the daemon to know a tab (a group for a new conversation) can wait for it. */
 	private tabsSaved: Promise<unknown> = Promise.resolve();
 
+	/** Sets the active view of the side panel and persists it with the window layout. */
+	setCodeView(view: CodeView): void {
+		if (this.codeView === view) return;
+		this.codeView = view;
+		this.saveTabs();
+		this.touch();
+	}
+
+	/** Open file path in the Files view for a conversation key ("agent:session") or "home" for the Files tab. */
+	codeFile(key: string): string | undefined {
+		return this.codeFiles.get(key);
+	}
+
+	/** Sets or clears the open file path in the Files view and persists it with the window layout. */
+	setCodeFile(key: string, file?: string): void {
+		const prev = this.codeFiles.get(key);
+		if (file) {
+			if (prev === file) return;
+			this.codeFiles.delete(key);
+			this.codeFiles.set(key, file);
+			while (this.codeFiles.size > 50) {
+				const oldest = this.codeFiles.keys().next().value;
+				if (oldest !== undefined) this.codeFiles.delete(oldest);
+			}
+		} else {
+			if (prev === undefined) return;
+			this.codeFiles.delete(key);
+		}
+		this.saveTabs();
+	}
+
+	/** Sets the Settings tab's section and agent page, persisting with the window layout. */
+	setSettingsPlace(section: string, agent?: string): void {
+		if (this.section === section && this.settingsAgent === agent) return;
+		this.section = section;
+		this.settingsAgent = agent;
+		this.saveTabs();
+		this.touch();
+	}
+
+	/** Saved scroll position (in CSS pixels) for `key`, or 0 when none is stored. */
+	scrollOf(key: string): number {
+		return this.scrolls.get(key) ?? 0;
+	}
+
+	/** Updates a saved scroll position (`top <= 0` clears it) and schedules a debounced layout save. */
+	setScroll(key: string, top: number): void {
+		const rounded = Number.isFinite(top) && top > 0 ? Math.round(top) : 0;
+		const prev = this.scrolls.get(key) ?? 0;
+		if (rounded === prev) return;
+		if (rounded <= 0) {
+			this.scrolls.delete(key);
+		} else {
+			this.scrolls.delete(key);
+			this.scrolls.set(key, rounded);
+			while (this.scrolls.size > 100) {
+				const oldest = this.scrolls.keys().next().value;
+				if (oldest !== undefined) this.scrolls.delete(oldest);
+			}
+		}
+		this.saveLayoutSoon();
+	}
+
+	private saveLayoutSoon(): void {
+		if (this.restoring || !this.opened || this.service.status !== "ready") return;
+		if (this.layoutSoon) clearTimeout(this.layoutSoon);
+		this.layoutSoon = setTimeout(() => {
+			this.layoutSoon = undefined;
+			this.reportLayout();
+		}, 350);
+	}
+
 	private saveTabs(): void {
 		this.syncDock();
 		if (this.restoring) return;
+		if (this.layoutSoon) ((clearTimeout(this.layoutSoon)), (this.layoutSoon = undefined));
 		this.reportLayout();
 	}
 
@@ -2750,15 +3073,30 @@ export class Store extends Model {
 		if (this.restoring || !this.opened || this.service.status !== "ready") return;
 		const chats = this.ordered.filter((t) => t.kind === "chat");
 		const activeIndex = Math.max(0, chats.indexOf(this.active!));
+		const activeItem: ActiveTabRef | undefined = !this.active
+			? undefined
+			: this.active.kind === "chat"
+				? { agent: this.active.agent, session: this.active.session }
+				: isNonChatTab(this.active.kind)
+					? this.active.kind
+					: undefined;
 		const arranged = dock.save(this.dock, (item) => this.keepItem(item));
+		const settings = this.tabs.some((t) => t.kind === "settings") || this.section !== "general" || this.settingsAgent
+			? { section: this.section, ...(this.settingsAgent ? { agent: this.settingsAgent } : {}) }
+			: undefined;
 		if (typeof bridge.windowLayout === "function") {
 			const snapshot: WindowLayout = {
 				...(this.service.host ? { host: this.service.host } : {}),
 				tabs: chats.map((t) => ({ agent: t.agent, session: t.session })),
 				active: activeIndex,
-				...(chats.length === 0 ? { noTab: true } : {}),
+				...(activeItem ? { activeItem } : {}),
+				...(this.tabs.length === 0 ? { noTab: true } : {}),
 				sidebar: this.sidebar,
 				code: this.hasPane("code"),
+				codeView: this.codeView,
+				...(this.codeFiles.size ? { codeFiles: Object.fromEntries(this.codeFiles) } : {}),
+				...(settings ? { settings } : {}),
+				...(this.scrolls.size ? { scroll: Object.fromEntries(this.scrolls) } : {}),
 				aside: false,
 				view: this.hasPane("view"),
 				dock: arranged,
@@ -2810,17 +3148,21 @@ export class Store extends Model {
 		return Boolean(dock.groupHolding(this.dock, PANE[which]));
 	}
 
-	/** An item as it is kept: a conversation by its name, a pane by its; a tab of another kind is not kept (it is not opened again at the start). */
+	/** An item as it is kept: a conversation by its name, a non-chat tab by its kind, or a pane by its name. */
 	private keepItem(item: string): DockItem | undefined {
 		const pane = paneOf(item);
 		if (pane) return pane;
 		const tab = this.tabOf(item);
-		return tab?.kind === "chat" ? { agent: tab.agent, session: tab.session } : undefined;
+		if (!tab) return undefined;
+		if (tab.kind === "chat") return { agent: tab.agent, session: tab.session };
+		if (isNonChatTab(tab.kind)) return tab.kind;
+		return undefined;
 	}
 
-	/** A kept item read back: the open tab of that conversation, or the pane. */
+	/** A kept item read back: the open tab of that conversation/kind, or the pane. */
 	private readItem(raw: unknown): string | undefined {
 		if (raw === "code" || raw === "view") return PANE[raw];
+		if (isNonChatTab(raw)) return this.tabs.find((t) => t.kind === raw)?.item;
 		if (!raw || typeof raw !== "object") return undefined;
 		const { agent, session } = raw as Record<string, unknown>;
 		return this.tabs.find((t) => t.kind === "chat" && t.agent === agent && t.session === session)?.item;
@@ -2949,7 +3291,7 @@ export class Store extends Model {
 		const { agent, session } = tab;
 		const [folder, goal, tree] = await Promise.all([api.folder(agent, session).catch(() => undefined), api.goal(agent, session).catch(() => undefined), api.worktree(agent, session).catch(() => undefined)]);
 		tab.folder = folder?.folder;
-		tab.worktree = tree?.worktree ? { branch: tree.worktree.branch, base: tree.worktree.base } : undefined;
+		tab.worktree = tree?.worktree ? { branch: tree.worktree.branch, base: tree.worktree.base, path: tree.worktree.path, repo: tree.worktree.repo } : undefined;
 		tab.workspace = folder?.workspace;
 		learnHome(folder?.workspace);
 		tab.goal = goal?.goal;
@@ -3500,9 +3842,8 @@ export class Store extends Model {
 		// In a worktree, or asked for a new one, it is always a new conversation: one of its own, beside the others in that folder.
 		if (have && !worktree && !fresh) return this.openTab(agent, have.session);
 		const taken = new Set(["main", ...used.map((u) => u.session), ...(await api.sessions(agent).catch(() => [] as Conversation[])).map((x) => x.session)]);
-		const base = (baseName(dir).replace(/[^A-Za-z0-9.-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "") || "folder").slice(0, 24);
-		let name = base;
-		for (let n = 2; taken.has(name); n++) name = `${base}-${n}`;
+		let name = sessionName();
+		while (taken.has(name)) name = sessionName();
 		const done = await this.attempt(() => api.setFolder(agent, name, dir));
 		if (!done) return;
 		const made = worktree ? await this.attempt(() => api.makeWorktree(agent, name, typeof worktree === "string" ? worktree : undefined)) : undefined;
@@ -3520,7 +3861,7 @@ export class Store extends Model {
 	/** What a conversation's tabs and the side bar show of its folder and worktree, as the daemon says now. */
 	private async followWorktree(agent: string, session: string): Promise<void> {
 		const [folder, tree] = await Promise.all([api.folder(agent, session).catch(() => undefined), api.worktree(agent, session).catch(() => undefined)]);
-		const worktree = tree?.worktree ? { branch: tree.worktree.branch, base: tree.worktree.base } : undefined;
+		const worktree = tree?.worktree ? { branch: tree.worktree.branch, base: tree.worktree.base, path: tree.worktree.path, repo: tree.worktree.repo } : undefined;
 		for (const t of this.tabs) if (t.kind === "chat" && t.agent === agent && t.session === session) ((t.folder = folder?.folder), (t.worktree = worktree), t.codeTick++, t.touch());
 		await this.refreshConversations(agent);
 	}
@@ -3689,6 +4030,14 @@ export class Store extends Model {
 		const mine = tab.add({ t: "user", text: typed, files: files.map((f) => f.name), quotes: sent, at: Date.now(), ...waits });
 		for (const f of files) if (f.preview) this.sentWith.set(tab.add({ t: "media", kind: "image", name: f.name, url: f.preview, ...waits }), mine);
 		tab.awaiting.push(text);
+		const titleKey = `${tab.agent}:${tab.session}`;
+		const conv = this.conversations.get(tab.agent)?.find((c) => c.session === tab.session);
+		const firstLine = (typed || text).trim();
+		let setTitle = false;
+		if (firstLine && !conv?.name && !conv?.topic && !this.titles.has(titleKey)) {
+			this.titles.set(titleKey, short(oneLine(firstLine), 48));
+			setTitle = true;
+		}
 		tab.touch();
 		// What it answered is no longer open: the tab's mark and the app's icon say so at once.
 		this.touch();
@@ -3717,6 +4066,7 @@ export class Store extends Model {
 				this.flash(`Sent to the agent while it works. Use ${shortcut("⌥↩")} to queue a message until the agent is done instead.`, "muted", 3000);
 			} else if (busy) this.flash("Queued. The agent answers it after finishing the current work.", "muted", 3000);
 		} catch (e) {
+			if (setTitle) this.titles.delete(titleKey);
 			tab.awaiting = tab.awaiting.filter((p) => p !== text);
 			tab.attachments.unshift(...files);
 			tab.quotes.unshift(...quotes);
@@ -3793,17 +4143,22 @@ export class Store extends Model {
 
 	async reset(tab: Tab): Promise<void> {
 		if (tab.kind !== "chat") return;
-		const ok = await this.pick({ title: `Start the conversation ${tab.session} with ${tab.agent} over?`, items: [{ value: "yes", label: "Forget it and start fresh", about: "This deletes the messages, the permissions you gave the agent here, the goal and the conversation's own subscriptions.", tone: "bad" }, { value: "no", label: "Cancel" }] });
+		const ok = await this.pick({ title: `Start the conversation ${this.titleOf(tab.agent, tab.session)} with ${tab.agent} over?`, items: [{ value: "yes", label: "Forget it and start fresh", about: "This deletes the messages, the permissions you gave the agent here, the goal and the conversation's own subscriptions.", tone: "bad" }, { value: "no", label: "Cancel" }] });
 		if (ok !== "yes") return;
 		if (!(await this.attempt(() => api.reset(tab.agent, tab.session)))) return;
 		this.freshen(tab);
+		void this.refreshConversations(tab.agent);
 	}
 
 	private freshen(t: Tab): void {
 		t.clear();
 		t.context = t.cacheShare = t.goal = t.swarm = undefined;
 		t.bookmarks = [];
-		this.taints.delete(`${t.agent}:${t.session}`);
+		const key = `${t.agent}:${t.session}`;
+		this.taints.delete(key);
+		this.titles.delete(key);
+		const conv = this.conversations.get(t.agent)?.find((c) => c.session === t.session);
+		if (conv) conv.topic = undefined;
 		t.note("Fresh conversation");
 		t.touch();
 		this.touch();
@@ -3986,7 +4341,6 @@ export class Store extends Model {
 
 	/** Pins or unpins a conversation, from its tab or its row in the side bar: a star on both, and first in its list. */
 	async pin(tab: Tab | { agent: string; session: string }, pinned: boolean): Promise<void> {
-		if (tab.session === "main") return this.flash("An agent's main conversation is always kept.");
 		if (!(await this.attempt(() => api.pinSession(tab.agent, tab.session, pinned)))) return;
 		const key = `${tab.agent}:${tab.session}`;
 		if (pinned) this.pins.add(key);
@@ -3999,14 +4353,19 @@ export class Store extends Model {
 		const done = await this.attempt(() => api.renameSession(agent, session, to));
 		if (!done) return;
 		for (const t of this.tabs) if (t.kind === "chat" && t.agent === agent && t.session === session) ((t.session = done.session), t.touch());
+		const conv = this.conversations.get(agent)?.find((c) => c.session === session);
+		if (conv) {
+			conv.session = done.session;
+			conv.name = done.name;
+		}
 		this.saveTabs();
+		this.touch();
 		void this.refreshConversations(agent);
 		void this.refreshTaints();
 	}
 
 	async askRename(tab: Tab): Promise<void> {
 		if (tab.kind !== "chat") return;
-		if (tab.session === "main") return this.flash("An agent's main conversation cannot be renamed.");
 		const to = await this.pick({ title: `Rename ${this.titleOf(tab.agent, tab.session)}`, items: [], free: true, placeholder: "New name" });
 		if (to?.trim()) await this.rename(tab.agent, tab.session, to.trim());
 	}
@@ -4413,7 +4772,7 @@ export class Store extends Model {
 		tab.runs.push(ok.text);
 		tab.touch();
 		if (this.active !== tab) this.activate(tab);
-		this.codeView = "terminal";
+		this.setCodeView("terminal");
 		this.open("code");
 		this.touch();
 	}
@@ -4426,7 +4785,7 @@ export class Store extends Model {
 		if (name.startsWith("focus:")) return this.activate(this.tabs.find((t) => t.key === name.slice(6)));
 		if (name.startsWith("tab-")) return this.activate(this.siblings(this.active)[Number(name.slice(4)) - 1]);
 		if (name.startsWith("code-")) {
-			this.codeView = name.slice(5) as CodeView;
+			this.setCodeView(name.slice(5) as CodeView);
 			this.open("code");
 			return this.touch();
 		}
@@ -4448,7 +4807,7 @@ export class Store extends Model {
 			case "browser":
 				// The browser is a part of the side panel: the key shows it there, and puts the panel away when it is in front.
 				if (this.shown("code") && this.codeView === "browser") return this.toggle("code");
-				this.codeView = "browser";
+				this.setCodeView("browser");
 				this.open("code");
 				return this.touch();
 			case "view":
@@ -4477,7 +4836,7 @@ export class Store extends Model {
 				return this.newInWorktree();
 			case "open-folder": {
 				const dir = await this.chooseFolder("Open a folder for a conversation");
-				return dir ? this.openFolder(dir) : undefined;
+				return dir ? this.openFolder(dir, undefined, false, true) : undefined;
 			}
 			case "close":
 				return tab ? this.closeTab(tab) : void bridge.closeWindow?.();
@@ -4656,6 +5015,12 @@ export class Store extends Model {
 			if (kind === "started") {
 				if (!this.busy.has(key)) this.busy.set(key, new Set());
 				this.busy.get(key)!.add(p.task);
+				if (p.kind === "prompt" && !p.compact && !this.titles.has(key)) {
+					const conv = this.conversations.get(p.agent)?.find((c) => c.session === p.session);
+					const rawText = typeof p.body === "string" && p.body.trim() ? p.body : typeof p.prompt === "string" ? p.prompt : "";
+					const clean = oneLine(rawText.replace(/\n\n\[(?:your owner points at|files attached by your owner,)[\s\S]*$/m, "").trim());
+					if (clean && !conv?.topic) this.titles.set(key, short(clean, 48));
+				}
 				this.dirty.add(this);
 			} else if (kind === "done" || kind === "failed") {
 				for (const tasks of this.busy.values()) tasks.delete(p.task);
@@ -4998,7 +5363,7 @@ export class Store extends Model {
 				const key = `${p.task}:${p.call}`;
 				if (p.phase === "start") {
 					// The agent wants its owner to see the browser: it is a part of the side panel.
-					if (/(^|_)browser_show$/.test(String(p.tool)) && tab === this.active && depth === 0) ((this.codeView = "browser"), this.open("code"));
+					if (/(^|_)browser_show$/.test(String(p.tool)) && tab === this.active && depth === 0) (this.setCodeView("browser"), this.open("code"));
 					tab.toolCalls++;
 					if (depth === 0) this.foldWords(tab, p.task);
 					// A question to the owner is not work: it stands in the thread as what was asked. What it asked comes with

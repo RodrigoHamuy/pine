@@ -1,0 +1,136 @@
+# ACP programs inside
+
+How an Agent Client Protocol program runs as a model (`src/acp.ts`, `src/acp-install.ts`,
+`mcp/acp-bridge.ts`). What owners read is [docs/references/acp.md](../references/acp.md); why it is
+built this way is [ADR 0008](../adr/0008-acp-programs-as-models.md); the rule is 18 in AGENTS.md.
+
+## The parts
+
+| Part | Where |
+|---|---|
+| The installed programs | `<home>/acp/acp.json` (`AcpFile`): name, version, install folder, command and arguments, models, sign-in methods, `toolPatienceSec`; `idleMinutes` for all |
+| A provider of pi's per program | `AcpHost.register`: `registerProvider("acp-<id>", { api: "pine-acp", streamSimple, models })`, called by `AgentManager.init` and `reloadModels`. `default` is always a model; the rest come from the program's option of category `model`, asked by `probe` |
+| JSON-RPC, a line each | `Rpc`, both ways over the child's stdin and stdout |
+| One process per program | `AcpHost.proc`/`start`: `sandboxArgv(..., network = true)` with `harnessRoots`, HOME its home, stopped after `idleMinutes` without a prompt or a held call |
+| A session per conversation | `sessionFor`: found by pi's `options.sessionId` (`AgentManager.acpConversation` looks the Live up); `session/new` with the conversation's folder as `cwd` (a name only: the sandbox does not open it) and the bridge as its one MCP server |
+| A step | `step`: new user words become `session/prompt`; results answer held calls; `consume` passes text and thinking on until a call (`toolUse`) or the end of the prompt |
+| The bridge | `serve`/`mcp`: one HTTP door on the loopback, `/mcp/<word>` per session, `tools/list` from `getCurrentTools`, `tools/call` held as a tool call of the step |
+| Install, remove, sign in | `src/acp-install.ts`, for `pine acp` and `/acp/*` in `src/http.ts` |
+
+## Lining up two loops
+
+pi calls `streamSimple` once per step; the program runs its whole turn inside one `session/prompt`.
+What the program says goes into a queue (`Sess.queue`); a step reads from it. A prompt has a number
+(`Sess.seq`), and the end of a prompt that is not the current one, or that was stopped, is skipped.
+
+- A call of one of pine's tools is held (`Held`). Calls that come within 40 ms end one step together.
+- A call pine has not answered `patienceOf(entry)` seconds later (the program's `toolPatienceSec`
+  less 30, or 80% when it is a minute or less) is answered as still running and noted in
+  `Sess.released`; its result goes into the next prompt as a message of pine's (`Sess.late`), or a
+  new prompt is sent at once when the program has ended its turn meanwhile.
+- pi's abort signal is watched for the whole run (`watched`): a stop between steps cancels the
+  program's turn and answers what is held with "Stopped by the owner".
+- A session remembers how many messages it was given and their roles and times (`seen`, `print`).
+  A conversation whose beginning no longer matches (undo, a branch, a move, another program) gets a
+  new session, and the first prompt carries the conversation so far as text (`transcript`).
+
+pi's `onPayload` is not called: `steady()` and `slotted()` never see an ACP request.
+
+## The stand-in
+
+`test/support/acp-agent.mjs` speaks ACP and is scripted by `<<ACP {"steps":[...]}>>` in a prompt
+(its header lists the steps). It writes what it was told to `record.jsonl` in its HOME, which the
+tests read from `<home>/acp/<id>/home/`. `ACP_STANDIN_NO_SYSTEM=1` makes it take no system prompt,
+`ACP_STANDIN_STDIO=1` says it starts MCP servers itself (the stand-in speaks only HTTP to the
+bridge, so that path has no test yet). `PINE_ACP_REGISTRY` (tests only) names a registry file.
+
+## Adding a program pine offers
+
+Add its registry id to `OFFERED` in `src/acp-install.ts` with its vendor and how long it waits for
+an MCP call. Install it by hand, sign in, and run one turn with one tool call; look in pine's log
+for lines about tools of its own.
+
+## What the real programs expect
+
+Found on Claude Agent 0.114.0 (`@agentclientprotocol/claude-agent-acp`), and kept in the stand-in
+(`test/support/acp-agent.mjs`), which refuses what it refuses:
+
+- `systemPrompt` of `session/new` is `{ mode, content: [text blocks] }`, with a mode its capability
+  lists (`sessionCapabilities.systemPrompt.mode.override` or `.append`). A string is "Invalid params".
+- `cwd` has to be a folder it can read: a session starts in its own home, never the conversation's
+  folder, which its sandbox closes.
+- Its sign-in methods are listed only for a client with `clientCapabilities.auth.terminal`. The
+  subscription's is `--cli auth login --claudeai`, run as the program with those arguments.
+- Claude Code keeps its sign-in in the Keychain through the `security` command and falls back to
+  `~/.claude/.credentials.json` when that fails. Behind the sandbox it fails, so the sign-in, run
+  there too, is a file in the program's home, which the program reads when it works.
+- Without a sign-in a prompt is refused with `Authentication required`.
+- Claude Code connects to its MCP servers, and lists their tools, while `session/new` is still open:
+  the bridge's door knows a session's word and its tools before `session/new` returns (`early`),
+  else it answers 404 and Claude Code says `ENDPOINT_NOT_FOUND` and goes on without pine's tools.
+- A session is opened as a model and nothing more by `_meta` on `session/new` (`PLAIN` in
+  `src/acp.ts`): `disableBuiltInTools`, and `claudeCode.options`, which the adapter hands to the SDK's
+  `query()` (`tools: []`, `settingSources: []`, `strictMcpConfig`, `allowedTools: ["mcp__pine"]`, and
+  in `env` `ENABLE_TOOL_SEARCH=false`, `ENABLE_CLAUDEAI_MCP_SERVERS=false`,
+  `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`). Without them Claude Code
+  declares its own tools, puts pine's behind `ToolSearch`, and brings the signed-in account's
+  connectors, skills, agent types and e-mail into the conversation. Other programs ignore these keys.
+- Its notices (an MCP server that did not start, a fallback to another model after a refusal) are
+  quoted into its answer as `> **Title:** ...` unless the client has
+  `clientCapabilities.session.notices`; pine has it, takes them as `notice` updates and logs them.
+
+- It can resume a session (`sessionCapabilities.resume`): `session/resume` takes `sessionId`, `cwd`,
+  `mcpServers`, `systemPrompt` and `_meta` (`PLAIN` again) and answers without a session id. pine notes
+  each conversation's session in `<home>/acp/<id>/sessions.json` (the 200 newest; how many messages it
+  heard and a print of them), and resumes it only where the conversation's first messages still give
+  that print, else (undo, branch, move) it tells the conversation again. A failed resume falls back to
+  `session/new`.
+- Its usage limits come in `usage_update` as `_meta["_claude/rateLimit"]` (`status`, `rateLimitType`,
+  `resetsAt` in seconds, `utilization` 0 to 1), and a prompt refused at a limit fails with -32603 and
+  `data.errorKind: "rate_limit"`, `data.rateLimit`. pine takes only those values (`limitOf`), keeps
+  the last one per program in memory (`AcpHost.limit`) and hands it to `GET /acp`.
+
+Found on Google Antigravity 1.5.2 (`agy_acp_server.par`):
+
+- It signs in over ACP (`authenticate` with `oauth-personal`), not in a terminal: it prints "Open the
+  following link to authenticate ..." with the Google address to stderr, tries to open a browser
+  (which does not get out of its sandbox), and listens on a loopback port for the browser to come back.
+  For a UI pine reads its stderr like a terminal's output, so the address reaches the dialog; the
+  stand-in's `authenticate` does the same, and its test sends the browser's way back through the sandbox.
+- Without a Keychain it keeps the sign-in in a file of its home (`.gemini/`).
+- Its own tools (`run_command`, `view_file`, `edit_file`, `search_web`, `finish` and the others) are turned off by
+  `_meta.antigravity.enabledTools: []` on `session/new` and `session/resume` (an allowlist; empty is none), and
+  `eagerMcpServers: ["pine"]` declares pine's tools to the model rather than behind its `call_mcp_tool`. Both are
+  in `PLAIN`.
+- It asks `session/request_permission` before it calls a tool of an MCP server, titled `<server>_<tool>`
+  (`pine_manual`). pine says yes to a title that names one of pine's tools (`pineTool`): the call then comes to
+  the bridge, where pine's gate decides it. Every other permission is refused.
+- It ends a turn with stop reason `refusal` when its quota is used up (its `QUOTA_EXHAUSTED`), and for nothing
+  else: `REFUSAL_MEANS` in `src/acp.ts` says so in the error, with "quota exceeded", which pi does not retry.
+- It announces a call of one of pine's tools (`pine_bash`) that may never reach the bridge (a call beside the one
+  that ended the step). `toolDone` takes a title that names one of pine's tools for pine's, not one of its own.
+
+Found on OpenCode 2.2.5 / 2.4.4 (`opencode acp`):
+
+- OpenCode v2 defaults to allowing every built-in tool (`read`, `edit`, `shell`, `webfetch`, `websearch`, …) and
+  wrapping client-supplied MCP servers in Code Mode (`execute`). Passing `OPENCODE_CONFIG_CONTENT` when starting
+  the ACP server (`OPENCODE_PLAIN_ENV` in `src/acp.ts`, not during `login`) with `permissions` denying `*` (which
+  also turns Code Mode off) and allowing `pine_*` turns its own tools off and exposes pine's bridge tools directly,
+  without modifying the owner's `opencode.json`.
+- OpenCode attaches client-supplied `mcpServers` to the session's `cwd` directory rather than to the session itself,
+  replacing any existing server with the same name (`pine`) in that directory. `sessionCwd()` gives each conversation
+  a deterministic folder of its own under `<home>/acp/opencode/home/cwds/` (`PER_SESSION_CWD`), so concurrent
+  conversations and sub-agents never overwrite each other's bridge and `session/resume` passes the same `cwd`
+  OpenCode requires. Empty folders whose sessions are no longer in `sessions.json` or active are removed by `pruneCwds`.
+- Its `opencode-login` terminal auth method (`opencode acp --login`) runs an interactive provider picker that refuses
+  to run without a TTY. `OFFERED.opencode.terminalLogin` makes `AcpSignIns.start` answer `step: "terminal"` at once
+  (and any other program that exits complaining about needing an interactive terminal transitions to `step: "terminal"`),
+  so Settings shows `pine acp login opencode` to run in a terminal.
+- Its `model` option values include a slash (`provider/model`, e.g. `anthropic/claude-sonnet-5-5`), which `resolveModel`
+  splits on the first `/` (`acp-opencode/<provider>/<model>`).
+
+## Not done yet
+
+- Turning the own tools off for programs other than Claude Agent, Antigravity and OpenCode (Gemini CLI, Codex): there
+  they are refused (no capability, every permission refused) and held by the sandbox.
+- `uvx` packages.

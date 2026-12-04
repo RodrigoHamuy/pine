@@ -58,12 +58,13 @@ import type { Notices } from "./notices.ts";
 import { homePath } from "./workspace-view.ts";
 import { branchFile, onBranch, ownerMessage, redoMessage, sessionFile, standingBefore, Turns, type TurnView, type UndoHost, undoMessage, type UndoResult, undoTo } from "./undo.ts";
 import { maybeSilent, silent } from "./silent.ts";
-import { classify, LOOK_TOOLS, pineOwn, pineOwnRefusal, PLAN_REFUSAL, SETUP_TOOLS, ROUTERS } from "./actions.ts";
+import { ACP_PREFIX, AcpHost, type Conversation as AcpConversation, cannotRun as acpCannotRun } from "./acp.ts";
+import { classify, LOOK_TOOLS, pineOwn, pineOwnRefusal, PLAN_REFUSAL, SETUP_TOOLS } from "./actions.ts";
 import { type Quota, Quotas } from "./quota.ts";
 import { Type } from "typebox";
 import { type Arrangement, arrange, moveBlock, type OrderItem, type OrderRoot, sameItem, sortedOrder, without } from "./conversation-order.ts";
 import type { AskedQuestion, ContextUse, ImageRef, PineEvent, ReplyTarget, Task, TaskKind, TaskResult, TaskStatus, Todo, TranscriptEntry, Trust } from "./types.ts";
-import { callTiming, cleanName, errText, expandHome, type Logger, hashedKey, onPath, programName, safeName, since, sleep, speedOf, speedText, truncate } from "./util.ts";
+import { AUTO_SESSION, callTiming, cleanName, errText, expandHome, type Logger, hashedKey, onPath, programName, safeName, since, sleep, speedOf, speedText, truncate } from "./util.ts";
 
 const BUILTIN_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"];
 const DEFAULT_TOOLS = ["read", "bash", "edit", "write"];
@@ -307,11 +308,33 @@ interface Released {
 	at: number;
 	since?: number;
 	tainted?: boolean;
+	/**
+	 * The conversations that said it can go, in themselves or in a copy pine asked (`TaskMeta.copyOf`): when, and
+	 * when the run that said so began. A conversation that used the file has to be among them before it goes.
+	 */
+	by?: Record<string, Said>;
+}
+interface Said {
+	at: number;
+	since?: number;
+	/** Said in a copy of the conversation pine asked: its answer is not in the conversation, so the review ends with the release. */
+	copy?: boolean;
 }
 /** How long after a release the run that made it may still name or read the file without that being a use: its answer. */
 const REVIEW_AFTER_MS = 10 * 60_000;
-/** The stretch of time in which a file's use is the review that released it. */
-const reviewOf = (r: Released | undefined) => (r ? { from: r.since ?? r.at, to: r.at + REVIEW_AFTER_MS } : undefined);
+type Window = { from: number; to: number };
+const windowOf = (s: Said): Window => ({ from: s.since ?? s.at, to: s.at + (s.copy ? 0 : REVIEW_AFTER_MS) });
+/** The stretches of time in which a read of the file is a review that released it: the agent's, and each conversation's. */
+const reviewOf = (r: Released | undefined): Window[] => (r ? [windowOf(r), ...Object.values(r.by ?? {}).map(windowOf)] : []);
+/**
+ * The stretches in which a conversation's naming of the file is that conversation's own review. A release noted
+ * before pine noted which conversation said it stands for all of them.
+ */
+const namingOf =
+	(r: Released | undefined) =>
+	(session: string): Window[] =>
+		!r ? [] : !r.by ? [windowOf(r)] : r.by[session] ? [windowOf(r.by[session])] : [];
+const inWindows = (at: number, ws: Window[]) => ws.some((w) => at >= w.from && at <= w.to);
 /** The most files of a released folder looked at one by one in one tidying. */
 const MAX_FOLDER_FILES = 5000;
 /** The tools of a review: a call of one names files without using them. */
@@ -324,6 +347,8 @@ export type ReviewEntry = WorkspaceEntry & {
 	/** In how many conversations that are kept the agent used it, and when last. */
 	used: number;
 	last?: number;
+	/** The conversations (their keys) that used it and have not said since that it can go: it stays for them. */
+	waits?: string[];
 	/** It lies in a folder that is emptied by age, after this many days. */
 	swept?: number;
 	/** The agent said it relies on it, or on something in it. */
@@ -428,6 +453,8 @@ export interface SubmitOptions {
 	thinking?: string;
 	/** pine started it by itself and nobody is there to answer (`TaskMeta.unattended`). */
 	unattended?: boolean;
+	/** See TaskMeta.copyOf: with session "new" only. */
+	copyOf?: string;
 	label?: string;
 	/** The folder of the conversation that hands this task on (delegation). */
 	folder?: string;
@@ -526,6 +553,8 @@ export interface Live {
 	/** The folder the owner opened for this conversation, if any: where its tools start, and readable and writable for it. */
 	folder?: string;
 	sandboxed: boolean;
+	/** Family router tool names declared for this session (src/catalogue.ts). */
+	routers?: Set<string>;
 	idleTimer?: NodeJS.Timeout;
 	/**
 	 * Messages given to the running work that the model has not answered to yet (see `whenBusy:
@@ -613,6 +642,8 @@ export class AgentManager {
 	schedules?: Scheduler;
 	private modelRuntime!: ModelRuntime;
 	private lives = new Map<string, Live>();
+	/** The ACP programs the owner installed, as providers of pi's (src/acp.ts). */
+	readonly acp: AcpHost;
 	private creating = new Map<string, Promise<Live>>();
 	private lanes = new Map<string, Promise<void>>();
 	private quieting = new Map<string, Promise<void>>();
@@ -781,6 +812,7 @@ export class AgentManager {
 		this.boards.onChange = (board, what, item, cause) => this.boardChanged(board, what, item, cause as PineEvent | null | undefined);
 		this.approvals = deps.approvals;
 		this.log = deps.log;
+		this.acp = new AcpHost(deps.cfg, deps.log, (id) => this.acpConversation(id));
 		this.limiter = new Limiter(deps.cfg.limits.maxConcurrentRuns);
 		this.slots = new SlotBook(
 			this.kv.get<Record<string, Array<Occupant | undefined>>>("slots") ?? undefined,
@@ -965,6 +997,7 @@ export class AgentManager {
 	async init(): Promise<void> {
 		// models.json is only needed for your own model servers; pi's built-in providers work without it.
 		this.modelRuntime = await modelRuntime(this.cfg.home, (problem) => this.log.warn(problem));
+		this.acp.register(this.modelRuntime);
 		// Fail early on unknown models. No model at all is how a new home starts: a sign-in chooses one (settleModel in src/owner.ts).
 		for (const a of Object.values(this.cfg.agents)) if (a.model ?? this.cfg.defaults.model) this.modelFor(a);
 		// What the owner allowed a conversation holds until the daemon restarts: nothing is left over from the last run.
@@ -988,6 +1021,16 @@ export class AgentManager {
 	/** Read models.json again: a model server was added or removed. Conversations use it from their next start, which a change of model is. */
 	async reloadModels(): Promise<void> {
 		this.modelRuntime = await modelRuntime(this.cfg.home, (problem) => this.log.warn(problem));
+		this.acp.register(this.modelRuntime);
+	}
+
+	/** The conversation a request to an ACP program is for, by pi's id of its session. */
+	private acpConversation(piSession: string): AcpConversation | undefined {
+		for (const live of this.lives.values()) {
+			if (live.session?.sessionManager?.getSessionId?.() !== piSession) continue;
+			return { agent: live.agent.id, key: `${live.agent.id}:${live.key}`, cwd: live.folder ?? live.agent.workspace, taint: (reason) => live.taint(reason) };
+		}
+		return undefined;
 	}
 
 	get models(): ModelRuntime {
@@ -1074,7 +1117,11 @@ export class AgentManager {
 				? `${ref} is not a model pine knows.`
 				: !available.has(ref)
 					? `${ref} needs a sign-in to ${provider} or a key for it, and there is none.`
-					: provider === "dev" && !claude
+					: provider.startsWith(ACP_PREFIX) && acpCannotRun()
+						? `${ref} is an ACP program, and ${acpCannotRun()}.`
+						: provider.startsWith(ACP_PREFIX) && this.acp.installed.harnesses[provider.slice(ACP_PREFIX.length)]?.signIn
+							? `${ref} needs a sign-in (${this.acp.installed.harnesses[provider.slice(ACP_PREFIX.length)]!.signIn}).`
+							: provider === "dev" && !claude
 						? `${ref} is Claude through the "claude" command of Claude Code, and this computer has no such command.`
 						: undefined;
 	}
@@ -1212,6 +1259,9 @@ export class AgentManager {
 				thinking: o.leaf ? o.thinking : undefined,
 				label: o.label,
 				...(o.unattended ? { unattended: true } : {}),
+				// A conversation of the owner's own that there is, by its key as pine lists it: never what outside content
+				// started (`~u`) or a one-off.
+				...(ephemeral && trust === "owner" && o.copyOf && !o.copyOf.endsWith("~u") && this.tasks.sessions(agent.id).some((x) => x.session === o.copyOf) ? { copyOf: o.copyOf } : {}),
 				requeued: o.requeued,
 				compact: o.compact,
 				via: trust === "owner" && o.via === "app" ? "app" : undefined,
@@ -1925,7 +1975,7 @@ export class AgentManager {
 	 * An agent's conversations: pinned ones first, then the most recently used. `expires` is when
 	 * one is removed by itself if nothing more is said in it; one without it stays.
 	 */
-	conversations(agentId: string): Array<{ session: string; name?: string; tasks: number; last: number; pinned: boolean; open: boolean; working: boolean; outside?: string; expires?: number; folder?: string; group?: string; branch?: { from: string; at?: number }; worktree?: { branch: string; base: string; path: string; repo: string } }> {
+	conversations(agentId: string): Array<{ session: string; name?: string; topic?: string; tasks: number; last: number; pinned: boolean; open: boolean; working: boolean; outside?: string; expires?: number; folder?: string; group?: string; branch?: { from: string; at?: number }; worktree?: { branch: string; base: string; path: string; repo: string } }> {
 		const agent = this.cfg.agents[agentId];
 		if (!agent) throw new Error(`unknown agent "${agentId}"`);
 		const pinned = this.pinned();
@@ -1937,8 +1987,18 @@ export class AgentManager {
 			const stays = base === "main" || pinned.includes(`${agentId}:${s.session}`) || open.includes(s.session) || group !== undefined || agent.subscribe.some((x) => x.session === base) || agent.schedules.some((x) => x.session === base) || !(days > 0);
 			const working = [...this.running.values()].some((r) => r.task.agent === agentId && r.task.session === s.session);
 			const name = s.session.endsWith("~u") ? undefined : this.nameOf(agentId, s.session);
-			return { ...s, ...(name ? { name } : {}), pinned: pinned.includes(`${agentId}:${s.session}`), open: open.includes(s.session), working, outside: this.outsideMark(agentId, s.session), expires: stays ? undefined : s.last + days * 86_400_000, folder: this.folderOf(agentId, s.session), ...(group ? { group } : {}), branch: s.session.endsWith("~u") ? undefined : this.branchOf(agentId, s.session), worktree: s.session.endsWith("~u") ? undefined : worktreeBrief(this.worktreeOf(agentId, s.session)) };
+			const topic = s.session.endsWith("~u") ? undefined : s.topic;
+			return { session: s.session, tasks: s.tasks, last: s.last, ...(name ? { name } : {}), ...(topic ? { topic } : {}), pinned: pinned.includes(`${agentId}:${s.session}`), open: open.includes(s.session), working, outside: this.outsideMark(agentId, s.session), expires: stays ? undefined : s.last + days * 86_400_000, folder: this.folderOf(agentId, s.session), ...(group ? { group } : {}), branch: s.session.endsWith("~u") ? undefined : this.branchOf(agentId, s.session), worktree: s.session.endsWith("~u") ? undefined : worktreeBrief(this.worktreeOf(agentId, s.session)) };
 		});
+		// An untouched "main" conversation with a user-set name or pin still appears so UIs keep that state across reloads.
+		if (!list.some((s) => s.session === "main")) {
+			const name = this.nameOf(agentId, "main");
+			const isPinned = pinned.includes(`${agentId}:main`);
+			if (name || isPinned) {
+				const group = this.groupOf(agentId, "main");
+				list.push({ session: "main", tasks: 0, last: 0, ...(name ? { name } : {}), pinned: isPinned, open: open.includes("main"), working: [...this.running.values()].some((r) => r.task.agent === agentId && r.task.session === "main"), outside: this.outsideMark(agentId, "main"), expires: undefined, folder: this.folderOf(agentId, "main"), ...(group ? { group } : {}), branch: undefined, worktree: worktreeBrief(this.worktreeOf(agentId, "main")) });
+			}
+		}
 		// A branch whose conversation is gone is a conversation like any other.
 		const names = new Set(list.map((s) => s.session));
 		for (const s of list) if (s.branch && !names.has(s.branch.from)) s.branch = undefined;
@@ -2300,11 +2360,11 @@ export class AgentManager {
 		return typeof name === "string" && name ? name : undefined;
 	}
 
-	/** Keep a conversation's name as it was written; one that is its key is not kept. */
+	/** Keep a conversation's explicit name as it was written; one that is its own non-auto key is not duplicated. */
 	nameSession(agentId: string, session: string, name: string): void {
 		const key = sessionKey(session.replace(/~u$/, ""));
 		const text = cleanName(name);
-		this.kv.set(`name:${agentId}:${key}`, text && text !== key ? text : null);
+		this.kv.set(`name:${agentId}:${key}`, text && (text !== key || key === "main" || AUTO_SESSION.test(key)) ? text : null);
 	}
 
 	/**
@@ -2644,9 +2704,23 @@ export class AgentManager {
 		// A name that another conversation has already is refused below, under that one's key. A new name that comes to
 		// this conversation's own key keeps it ("Login fix 🔐" to "Login fix 🔓" stays Login_fix), never a hashed one.
 		const other = this.namedKeys(agentId, name).find((k) => k !== a && !k.startsWith("thread-"));
+		if (from.endsWith("~u")) throw new Error("this conversation holds what came from outside and cannot be renamed");
+		if (a === "main") {
+			// Keep the internal key "main" so agent-scoped subscriptions, schedules and routes stay wired;
+			// store the display name in kv (`name:<agent>:main`).
+			if (other) throw new Error(`${agentId} already has a conversation called ${this.nameOf(agentId, other) ?? other}`);
+			const slug = sessionKey(name);
+			if (slug !== "main") {
+				const root = path.join(agent.dir, "sessions");
+				const clash = fs.existsSync(path.join(root, slug)) || fs.existsSync(path.join(root, `${slug}~u`)) || this.tasks.sessions(agentId).some((s) => s.session.replace(/~u$/, "") === slug);
+				if (clash && !this.nameOf(agentId, slug)) throw new Error(`${agentId} already has a conversation called ${slug}`);
+			}
+			this.nameSession(agentId, "main", name);
+			this.conversationChanged("rename", agentId, "main", "main");
+			return { session: "main", name };
+		}
 		const b = other ?? (sessionKey(name) === a ? a : this.keyForName(agentId, name));
 		const named = () => (this.nameSession(agentId, b, name), { session: b, ...(this.nameOf(agentId, b) ? { name } : {}) });
-		if (a === "main" || from.endsWith("~u")) throw new Error(a === "main" ? "the main conversation cannot be renamed" : "this conversation holds what came from outside and cannot be renamed");
 		if (a === b) {
 			const done = named();
 			this.conversationChanged("rename", agentId, from, b);
@@ -3352,10 +3426,10 @@ export class AgentManager {
 
 	/**
 	 * What pine itself knows about the use of an agent's files, asked by name: whether the agent's own
-	 * files (instructions, memory) or one of its schedules name it, and in how many of the conversations
+	 * files (instructions, memory) or one of its schedules name it, and in which of the conversations
 	 * that are kept the agent used it (`doings`), and when last. Read once for a whole review.
 	 */
-	private async evidence(agent: AgentConfig): Promise<(name: string, but?: { from: number; to: number }) => { noted: string[]; used: number; last: number }> {
+	private async evidence(agent: AgentConfig): Promise<(name: string, but?: (session: string) => Window[]) => { noted: string[]; used: number; last: number; uses: Array<{ session: string; last: number }> }> {
 		const workspace = realish(agent.workspace);
 		const texts: Array<[string, string]> = [];
 		for (const f of WORKSPACE_FILES) {
@@ -3367,24 +3441,25 @@ export class AgentManager {
 			}
 		}
 		for (const sc of agent.schedules) if (sc.task) texts.push([`the schedule ${sc.name}`, sc.task]);
-		const kept: Array<{ whole: string; parts: Array<{ at: number; text: string }> }> = [];
+		const kept: Array<{ session: string; whole: string; parts: Array<{ at: number; text: string }> }> = [];
 		for (const c of this.tasks.sessions(agent.id)) {
 			const parts = await this.doings(agent, c.session);
-			if (parts.length) kept.push({ whole: parts.map((p) => p.text).join("\n"), parts });
+			if (parts.length) kept.push({ session: c.session, whole: parts.map((p) => p.text).join("\n"), parts });
 		}
-		// `but`: a stretch of time that does not count, which is the review itself (what the agent wrote while it said what can go).
-		return (name, but) => {
+		// `but`: for each conversation, the stretches of time that do not count, which are its reviews (what the agent wrote there while it said what can go).
+		return (name, but = () => []) => {
 			const noted = texts.filter(([f, t]) => f !== name && names(t, name)).map(([f]) => f);
-			let used = 0;
 			let last = 0;
+			const uses: Array<{ session: string; last: number }> = [];
 			for (const c of kept) {
 				if (!names(c.whole, name)) continue;
-				const at = c.parts.findLast((p) => !(but && p.at >= but.from && p.at <= but.to) && names(p.text, name))?.at;
+				const skip = but(c.session);
+				const at = c.parts.findLast((p) => !inWindows(p.at, skip) && names(p.text, name))?.at;
 				if (at === undefined) continue;
-				used++;
+				uses.push({ session: c.session, last: at });
 				last = Math.max(last, at);
 			}
-			return { noted, used, last };
+			return { noted, used: uses.length, last, uses };
 		};
 	}
 
@@ -3411,8 +3486,10 @@ export class AgentManager {
 	 * An agent says which files of its own workspace it no longer needs and which it relies on. A name that
 	 * is not there is told back and not noted; so is one of its own files, which never go. `tainted`: it
 	 * said so in a conversation that had read outside content, which may be where the wish came from.
+	 * `conversation`: the conversation that said it, itself or in a copy pine asked; a release from one that had
+	 * read outside content does not take the place of one from one that had not.
 	 */
-	releaseFiles(agentId: string, o: { remove?: unknown; keep?: unknown; tainted?: boolean; since?: number }): { released: string[]; kept: string[]; refused: string[] } {
+	releaseFiles(agentId: string, o: { remove?: unknown; keep?: unknown; tainted?: boolean; since?: number; conversation?: string; copy?: boolean }): { released: string[]; kept: string[]; refused: string[] } {
 		const agent = this.cfg.agents[agentId];
 		if (!agent) throw new Error(`unknown agent "${agentId}"`);
 		const workspace = realish(agent.workspace);
@@ -3453,19 +3530,39 @@ export class AgentManager {
 			// (Named in both lists: it is kept.)
 			if (out.kept.includes(r)) continue;
 			delete v.kept[r];
-			v.released[r] = { at: Date.now(), ...(o.since ? { since: Math.min(o.since, Date.now()) } : {}), ...(o.tainted ? { tainted: true } : {}) };
+			const now: Said = { at: Date.now(), ...(o.since ? { since: Math.min(o.since, Date.now()) } : {}) };
+			const was = v.released[r];
+			const by = { ...(was?.by ?? {}), ...(o.conversation ? { [o.conversation]: o.copy ? { ...now, copy: true } : now } : {}) };
+			// What was said after outside content does not take the place of a release that was not.
+			const base = was && !was.tainted && o.tainted ? { at: was.at, ...(was.since ? { since: was.since } : {}) } : { ...now, ...(o.tainted ? { tainted: true } : {}) };
+			v.released[r] = { ...base, ...(Object.keys(by).length ? { by } : {}) };
 			out.released.push(r);
 		}
 		this.kv.set(`verdict:${agentId}`, Object.keys(v.released).length || Object.keys(v.kept).length ? v : null);
 		return out;
 	}
 
-	/** What the agent said of a file or a folder: of itself, or of a folder it lies in; and whether it holds something the agent keeps. */
+	/**
+	 * What the agent said of a file or a folder: of itself, or of a folder it lies in; and whether it holds
+	 * something the agent keeps. The conversations that released it are those of every release that covers it.
+	 */
 	private saidOf(v: Verdict, rel: string): { released?: Released; kept?: string } {
 		const above = (r: string) => r === rel || rel.startsWith(`${r}/`);
 		const kept = Object.keys(v.kept).find((r) => above(r) || r.startsWith(`${rel}/`));
-		const from = Object.keys(v.released).filter(above).sort((a, b) => b.length - a.length)[0];
-		return { ...(kept ? { kept } : {}), ...(from ? { released: v.released[from] } : {}) };
+		const covering = Object.keys(v.released).filter(above).sort((a, b) => b.length - a.length);
+		if (!covering.length) return kept ? { kept } : {};
+		const by: Record<string, Said> = {};
+		for (const r of covering) for (const [c, said] of Object.entries(v.released[r].by ?? {})) if (!by[c] || by[c].at < said.at) by[c] = said;
+		const released = { ...v.released[covering[0]], ...(Object.keys(by).length ? { by } : {}) };
+		return { ...(kept ? { kept } : {}), released };
+	}
+
+	/**
+	 * The conversations of the owner's that used a file and have not said since that it can go. What outside
+	 * content started (`~u`) is not asked, and holds a file only by a recent use.
+	 */
+	private waitingOn(uses: Array<{ session: string; last: number }>, r: Released | undefined): string[] {
+		return uses.filter((u) => !u.session.endsWith("~u") && !((r?.by?.[u.session]?.at ?? 0) >= u.last)).map((u) => u.session);
 	}
 
 	/**
@@ -3495,10 +3592,12 @@ export class AgentManager {
 			const e = shielded && !raw.own ? { ...raw, own: `protected ("${shielded}" is never removed)` } : raw;
 			const said = this.saidOf(v, rel);
 			// What the agent wrote while it said what it thinks of the file is that review, not a use of the file.
-			const k = knows(path.basename(rel), reviewOf(said.released));
+			const k = knows(path.basename(rel), namingOf(said.released));
 			const swept = Object.entries(rules.folders).find(([f]) => f === rel || rel.startsWith(`${f}/`))?.[1];
 			const holds = holdsProtected(rules.protect, rel);
-			entries.push({ ...e, noted: k.noted, used: k.used, ...(k.last ? { last: k.last } : {}), ...(swept ? { swept } : {}), ...(said.kept ? { keeps: true } : {}), ...(said.released ? { released: said.released.at } : {}), ...(holds ? { holds } : {}) });
+			// (What the agent keeps stays whatever anybody says: nobody is waited for.)
+			const waits = said.kept ? [] : this.waitingOn(k.uses, said.released);
+			entries.push({ ...e, noted: k.noted, used: k.used, ...(k.last ? { last: k.last } : {}), ...(waits.length ? { waits } : {}), ...(swept ? { swept } : {}), ...(said.kept ? { keeps: true } : {}), ...(said.released ? { released: said.released.at } : {}), ...(holds ? { holds } : {}) });
 			await new Promise((r) => setImmediate(r));
 		}
 		return { entries, total: listed.total, trash: await sizeOf(path.join(workspace, TRASH)), rules };
@@ -3513,7 +3612,8 @@ export class AgentManager {
 	 * How it goes on is the owner's setting for that agent (`cleanup.tidy`). "ask": the owner confirms
 	 * the list (`auto` false). "auto": nobody is asked, and so only what both agents named goes: the
 	 * agent itself released it (`release_files`, not in a conversation that had read outside content),
-	 * nothing changed or used it since, nothing wrote or used it for `idleDays` before that, and neither
+	 * every conversation of the owner's that used it said so too (`waitingOn`), nothing changed or used it
+	 * since, nothing wrote or used it for `idleDays` before that, and neither
 	 * the agent's memory or instructions nor a schedule names it. What fails one of these is `left`, with
 	 * why. `ask` puts the whole list to the owner all the same, for when they are there and want that.
 	 */
@@ -3589,12 +3689,15 @@ export class AgentManager {
 			const held = this.saidOf(v, rel).kept;
 			if (held) return `${agentId} said it relies on ${held === rel ? "it" : held}`;
 			if (st.mtimeMs > r.at) return `it was changed after ${agentId} released it`;
-			const review = reviewOf(r)!;
-			const k = knows(path.basename(rel), review);
-			// A read during the review is the review, and one in a pass over most of the workspace (a backup, a copy, the
+			const review = reviewOf(r);
+			const k = knows(path.basename(rel), namingOf(r));
+			// A read during a review is the review, and one in a pass over most of the workspace (a backup, a copy, the
 			// system's index) is that program's; the system's note of a read is only ever a hint of a use.
-			const read = (st.atimeMs >= review.from && st.atimeMs <= review.to) || scanned(scans, st.atimeMs) ? 0 : st.atimeMs;
+			const read = inWindows(st.atimeMs, review) || scanned(scans, st.atimeMs) ? 0 : st.atimeMs;
 			if (read > r.at || k.last > r.at) return `it was used after ${agentId} released it`;
+			// Only a conversation that used it knows what it is for: each of them has to have said it can go.
+			const waits = this.waitingOn(k.uses, r).map((c) => this.nameOf(agentId, c) ?? c);
+			if (waits.length) return `${waits.length === 1 ? "the conversation" : "the conversations"} ${waits.map((c) => `"${c}"`).join(", ")} of ${agentId} used it and ${waits.length === 1 ? "has" : "have"} not said that it can go`;
 			if (k.noted.length) return `${k.noted.join(" and ")} of ${agentId} still name${k.noted.length === 1 ? "s" : ""} it`;
 			const touched = Math.max(st.mtimeMs, read, k.last);
 			if (Date.now() - touched < idle) {
@@ -3690,6 +3793,8 @@ export class AgentManager {
 		await Promise.race([Promise.allSettled([...this.lanes.values()]), new Promise((r) => (grace = setTimeout(r, 5000)))]);
 		clearTimeout(grace);
 		await Promise.allSettled([...this.lives.values()].map((l) => this.dispose(l)));
+		this.openWords.clear();
+		await this.acp.stop();
 	}
 
 	private enqueue(task: Task): void {
@@ -3828,10 +3933,10 @@ export class AgentManager {
 					for (const k of ["readTokens", "readMs", "writeTokens", "writeMs"] as const) sum[k] += took[k];
 					stats.context = contextAfter(live!.session, e.message);
 					this.bus.publish(`agent/${agent.id}/message`, { ...ids, input: stats.input, output: stats.output, cached: stats.cached, context: stats.context, speed: speedOf(took), quota: this.quotas.get(live!.session?.model?.provider) }, live_);
-				} else if (e.type === "tool_execution_start" && ROUTERS.has(e.toolName)) {
+				} else if (e.type === "tool_execution_start" && live!.routers?.has(e.toolName)) {
 					// A tool that only hands the call on: what the owner is shown, and what is counted, is the call it leads to.
 					flush();
-				} else if (e.type === "tool_execution_end" && ROUTERS.has(e.toolName)) {
+				} else if (e.type === "tool_execution_end" && live!.routers?.has(e.toolName)) {
 					// It led to no call (an action it does not have): then that is the step, and it failed.
 					if (!routed.delete(String(e.toolCallId))) {
 						const out = (e.result?.content ?? []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("\n");
@@ -4627,6 +4732,10 @@ export class AgentManager {
 						)
 				: [];
 		live.leaf = profile.leaf;
+		// A copy of a conversation reads what it read: it carries its outside-content mark, never less.
+		const copiedMark = task.meta.copyOf ? this.outsideMark(agent.id, task.meta.copyOf) : undefined;
+		if (copiedMark) live.taint(copiedMark);
+		live.routers = fam ? new Set(fam.names) : undefined;
 		live.answers = new Set([...(fam?.names ?? []), ...stubs.map((t) => t.name)]);
 		const customTools = [...own, ...(fam ? fam.tools : []), ...stubs];
 
@@ -4676,7 +4785,12 @@ export class AgentManager {
 			const created = await createAgentSessionFromServices({ services, sessionManager: o.sessionManager, sessionStartEvent: o.sessionStartEvent, model, thinkingLevel: (live.thinking ?? agent.thinking) as any, excludeTools, customTools });
 			return { ...created, services, diagnostics: services.diagnostics };
 		};
-		const sessionManager = ephemeral ? SessionManager.create(cwd, sessionDir) : SessionManager.continueRecent(cwd, sessionDir);
+		// A run that answers for a conversation begins with a copy of what was said there, made in its own folder:
+		// the conversation's file is only read.
+		const copied = ephemeral && task.meta.copyOf ? branchFile(sessionFile(path.join(agent.dir, "sessions", task.meta.copyOf)), undefined, sessionDir, cwd) : undefined;
+		// Without what was said there it would answer for a conversation it knows nothing of: it does not answer.
+		if (task.meta.copyOf && !copied) throw new Error(`the conversation ${task.meta.copyOf} of ${agent.id} has no history pine could copy`);
+		const sessionManager = ephemeral && !copied ? SessionManager.create(cwd, sessionDir) : SessionManager.continueRecent(cwd, sessionDir);
 		const runtime = await createAgentSessionRuntime(createRuntime as any, { cwd, agentDir: agent.dir, sessionManager });
 		await runtime.session.bindExtensions({ onError: (e: any) => this.log.warn(`extension error in ${agent.id} (${e.event ?? "?"})`, String(e.error ?? e)) });
 		// The built-in tools are the ones this profile lists, and no other. Said here every time:
@@ -4961,7 +5075,8 @@ export class AgentManager {
 				}
 			}
 			else {
-				const p = realish(path.isAbsolute(target ?? "") ? target! : path.join(roots.workspace, target ?? ""));
+				const given = tilde(target ?? "");
+				const p = realish(path.isAbsolute(given) ? given : path.join(roots.cwd, given));
 				if (roots.secrets.some((s) => isInside(s, p) || isInside(p, s)) || isInside(roots.home, p) || isInside(p, roots.home)) return "pine's own configuration stays closed to agents";
 				if (kind === "write" && (isInside(realish(PINE_ROOT), p) || isInside(p, realish(PINE_ROOT)))) return "pine's own code cannot be made writable";
 				if (roots.others.some((o) => isInside(o, p) || isInside(p, o))) return `that belongs to another agent, and no answer of your owner's opens it. ${BETWEEN_AGENTS}`;
@@ -5339,7 +5454,7 @@ export class AgentManager {
 						execute: async (_id: string, p: any, signal: any) => {
 							// A file on this computer is not downloaded: said so, with what does work.
 							if (/^(file:|\/|~)/i.test(String(p.url ?? "").trim())) throw new Error("download fetches web addresses (https). A file on this computer is read with the read tool or copied with the shell, by path.");
-							const refused = checkPath(roots, "write", p.path, roots.workspace, live.variant());
+							const refused = checkPath(roots, "write", p.path, roots.cwd, live.variant());
 							if (refused) throw new Error(refused);
 							const got = await fetchToFile({ url: p.url, trusted: new Set(serverOrigins.keys()), open: (host) => (live.network() ? true : webAllows(host)), allowPrivate: webOptions.allowPrivate === true, maxBytes: cfg.limits.maxDownloadMb * 1024 * 1024, signal, headers: keyFor }).catch((e: unknown) => {
 								// A server that wants its key for a file: say which links pine sends it with.
@@ -5349,10 +5464,11 @@ export class AgentManager {
 							try {
 								if (sandboxFs) {
 									fs.chmodSync(got.file, 0o644);
-									const r = await sandboxExec(sandboxFs, ["/bin/sh", "-c", 'mkdir -p "$(dirname "$2")" && cp "$1" "$2"', "sh", got.file, p.path], { signal });
+									const r = await sandboxExec(sandboxFs, ["/bin/sh", "-c", 'mkdir -p "$(dirname "$2")" && cp "$1" "$2"', "sh", got.file, tilde(p.path)], { signal });
 									if (r.code !== 0) throw new Error(`could not save to ${p.path}: ${r.stderr.trim() || `exit ${r.code}`}`);
 								} else {
-									const target = path.isAbsolute(p.path) ? p.path : path.join(roots.workspace, p.path);
+									const expanded = tilde(p.path);
+									const target = path.isAbsolute(expanded) ? expanded : path.join(roots.cwd, expanded);
 									fs.mkdirSync(path.dirname(target), { recursive: true });
 									fs.copyFileSync(got.file, target);
 								}
@@ -5480,6 +5596,9 @@ export class AgentManager {
 				const fileKind = FILE_TOOLS[tool];
 				// The owner has said yes to this very call (and manual mode does not ask about it again).
 				let answered = false;
+				// The owner just granted sandbox access for this call: manual mode does not ask a second time,
+				// though critical actions, the approve list and sending after outside content still do.
+				let grantedHere = false;
 				// A tool of the bundled app control server, by its own name ("app_click").
 				const appServer = prefixes.find((p) => tool.startsWith(p.prefix) && profile.mcp[p.name]?.pine === "computer");
 				const appTool = appServer ? tool.slice(appServer.prefix.length) : undefined;
@@ -5490,8 +5609,9 @@ export class AgentManager {
 					const s = serverOf(tool);
 					const planned = classify(tool, input, {
 						roots,
-						cwd: agent.workspace,
+						cwd: roots.cwd,
 						shellReaches: true,
+						router: live.routers?.has(tool),
 						mcp: s !== undefined ? { readOnly: pi.getAllTools().find((x: any) => x.name === tool)?.annotations?.readOnlyHint === true, watched: false } : undefined,
 						app: appTool !== undefined ? { look: APP_LOOK.includes(appTool) } : undefined,
 						sends: false,
@@ -5508,7 +5628,7 @@ export class AgentManager {
 					// is critical for that, and the owner's yes to the hook must not stand in for this question.
 					let file: string | undefined;
 					if (tool === "bash") file = ownWrites(String(input.command ?? ""));
-					else if (tool !== "add_skill" && classify(tool, input, { roots, cwd: agent.workspace, shellReaches: true, sends: false, reachable: () => false }).cls === "own") file = fileKind ? (ownFileOf(roots, String(input.path ?? ""), agent.workspace) ?? "") : "";
+					else if (tool !== "add_skill" && classify(tool, input, { roots, cwd: roots.cwd, shellReaches: true, router: live.routers?.has(tool), sends: false, reachable: () => false }).cls === "own") file = fileKind ? (ownFileOf(roots, String(input.path ?? ""), roots.cwd) ?? "") : "";
 					if (file !== undefined) {
 						// A skill the agent keeps itself is named by where it lies in the workspace: every one of them is a SKILL.md.
 						const kind = file ? ownKind(roots, realish(file)) : "instructions";
@@ -5547,14 +5667,15 @@ export class AgentManager {
 				}
 				if (fileKind) {
 					const target = typeof input.path === "string" && input.path ? input.path : ".";
-					const check = () => checkPath(roots, fileKind, target, agent.workspace, live.variant());
+					const check = () => checkPath(roots, fileKind, target, roots.cwd, live.variant());
 					let why = check();
 					// Outside what the agent was given, and nothing else stands against it: the owner is asked, here.
-					const beyond = why && canAsk() ? outsidePath(roots, fileKind, target, agent.workspace, live.variant()) : undefined;
+					const beyond = why && canAsk() ? outsidePath(roots, fileKind, target, roots.cwd, live.variant()) : undefined;
 					if (beyond) {
 						const asked = await seek([{ kind: fileKind, path: grantPath(beyond) }], `${tool} ${target}`, "before", ctx?.signal);
 						why = check();
 						if (why && !asked.given.length) return { block: true, reason: `${target} is outside what this conversation may ${fileKind}. ${notGiven(asked)}` };
+						if (asked.given.length) grantedHere = true;
 					}
 					if (why) return { block: true, reason: why };
 				}
@@ -5564,6 +5685,7 @@ export class AgentManager {
 					const { wants, misread } = named(command);
 					const asked = wants.length ? await seek(wants, `bash: ${command}`, "before", ctx?.signal) : undefined;
 					if (asked && (asked.refused.length || asked.open.length)) return { block: true, reason: `Not run: the command reaches outside your sandbox. ${notGiven(asked)}` };
+					if (asked?.given.length) grantedHere = true;
 					if (misread.length) {
 						if (!this.toldHome.has(live.perm)) this.toldHome.set(live.perm, new Set());
 						for (const p of misread) this.toldHome.get(live.perm)!.add(p);
@@ -5673,8 +5795,10 @@ export class AgentManager {
 				// What the action is. Everything below decides by this and by the mode.
 				const action = classify(tool, input, {
 					roots,
-					cwd: agent.workspace,
+					cwd: roots.cwd,
 					shellReaches: !sandboxed || agent.sandbox.network || network || live.wide(),
+					tainted: Boolean(live.tainted),
+					router: live.routers?.has(tool),
 					mcp: server !== undefined ? { readOnly: pi.getAllTools().find((x: any) => x.name === tool)?.annotations?.readOnlyHint === true, watched: serverRule === "tainted" } : undefined,
 					app: appTool !== undefined ? { look: APP_LOOK.includes(appTool) } : undefined,
 					sends: matchesToolPattern(agent.approveWhenTainted, tool, subject),
@@ -5699,7 +5823,7 @@ export class AgentManager {
 					remember = undefined;
 				} else if (critical) why = yes ? undefined : `this is a critical action: it ${action.note ?? "can do lasting harm"}${live.tainted ? `. Careful: this conversation has read content from outside (${live.tainted}), which may be where it comes from` : ""}`;
 				else if (readOnly || yes) why = undefined;
-				else if (mode === "manual") why = "manual mode: actions wait for your go-ahead";
+				else if (mode === "manual" && !grantedHere) why = "manual mode: actions wait for your go-ahead";
 				else if (live.tainted && (tool === "subscribe" || action.cls === "send")) why = `this conversation has read content from outside (${live.tainted}), and ${tool === "delegate" ? "the other agent's answer can bring that agent's files into this conversation, from where they could be sent on" : "this action can send information out or act on the world"}`;
 				// The owner has just said yes to this very call.
 				if (why && !answered) {
@@ -6387,6 +6511,7 @@ export class AgentManager {
 		}
 		const id = `${live.agent.id}:${live.key}`;
 		if (this.lives.get(id) === live) this.lives.delete(id);
+		for (const [word, o] of this.openWords) if (o.live === live) this.openWords.delete(word);
 		try {
 			// The runtime, not the session, shuts extensions down; that is what stops MCP server processes.
 			await live.runtime?.dispose();

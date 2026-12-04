@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import http from "node:http";
+import { type AcpLimit, modelsOf, readAcp, cannotRun as acpCannot } from "./acp.ts";
+import { type AcpProgress, AcpSignIns, available as acpAvailable, install as acpInstall, OFFERED as ACP_OFFERED, remove as acpRemove, usersOf as acpUsers } from "./acp-install.ts";
 import { checkAgentId } from "./admin.ts";
 import { checkNewAgent, instructionsWith } from "./agent-admin.ts";
 import { chromeState, connectChrome, disconnectChrome } from "./chrome.ts";
@@ -66,6 +68,16 @@ export class HttpServer {
 	private token: string;
 	private server?: http.Server;
 	private hits = new Map<string, number[]>();
+	/** What an install or a new question to an ACP program is at, by the program's id, for `GET /acp`. */
+	private acpBusy = new Map<string, AcpProgress>();
+	/** The sign-ins to ACP programs the owner started in a UI. */
+	private acpSignIns = new AcpSignIns();
+
+	/** The usage limit a program last reported, while it has not reset. */
+	private acpLimit(id: string): { limit?: AcpLimit } {
+		const limit = this.manager.acp.limit(id);
+		return limit && !(limit.resetsAt && limit.resetsAt <= Date.now()) ? { limit } : {};
+	}
 	port = 0;
 
 	private sources?: SourceHost;
@@ -104,7 +116,9 @@ export class HttpServer {
 	}
 
 	async stop(): Promise<void> {
+		this.acpSignIns.stopAll();
 		this.owner.stop();
+		this.hits.clear();
 		this.server?.closeAllConnections?.();
 		await new Promise<void>((r) => (this.server ? this.server.close(() => r()) : r()));
 	}
@@ -182,6 +196,13 @@ export class HttpServer {
 				}
 				if (url.pathname === "/tasks") return send(200, this.tasks.list({ agent: q.get("agent") ?? undefined, session: q.get("session") ?? undefined, status: (q.get("status") as any) ?? undefined, limit: num("limit") }));
 				if (url.pathname === "/models") return send(200, await this.manager.availableModels());
+				// Agent Client Protocol: the programs installed, and what the registry offers (read only when asked).
+				if (url.pathname === "/acp") {
+					const running = new Set(this.manager.acp.running());
+					const installed = Object.entries(readAcp(this.cfg.home).harnesses).map(([id, e]) => ({ id, name: e.name, version: e.version, models: modelsOf(e).map((m) => `acp-${id}/${m.id}`), auth: (e.auth ?? []).map((m) => m.name ?? m.id), running: running.has(id), users: acpUsers(this.cfg, id), login: `pine acp login ${id}`, ...(e.signIn ? { signIn: e.signIn } : {}), ...this.acpLimit(id) }));
+					return send(200, { installed, offered: Object.keys(ACP_OFFERED), ...(this.acpBusy.size ? { progress: Object.fromEntries(this.acpBusy) } : {}), signIn: this.acpSignIns.all(), ...(acpCannot() ? { cannot: acpCannot() } : {}) });
+				}
+				if (url.pathname === "/acp/available") return send(200, await acpAvailable(this.cfg.home, q.get("any") === "1"));
 				if (url.pathname === "/mcp") return send(200, listServers(this.cfg));
 				if (url.pathname === "/sources") return send(200, this.sources?.list() ?? []);
 				if (parts[0] === "agents" && parts[2] === "sources" && parts.length === 3) {
@@ -348,6 +369,59 @@ export class HttpServer {
 				const code = typeof body.code === "number" && Number.isInteger(body.code) && body.code >= 0 && body.code < 256 ? body.code : undefined;
 				const task = this.manager.terminalReport(parts[1], body.session, { command: body.command.slice(0, 4000), state: body.state, code, seconds: n(body.seconds, 1e7) ?? 0, output: typeof body.output === "string" ? body.output.slice(-16_000) : "" });
 				return send(202, { task: task.id });
+			}
+			// The owner signs in to an ACP program from a UI: the program's own sign-in, run behind its sandbox by the daemon.
+			// The UI is told the page to open and whether it waits for a code; the code goes to the program alone.
+			if (url.pathname === "/acp/login" || url.pathname === "/acp/login/code" || url.pathname === "/acp/login/cancel") {
+				const id = typeof body.id === "string" ? body.id : "";
+				if (!readAcp(this.cfg.home).harnesses[id]) throw new HttpError(404, `no ACP program "${id}" is installed`);
+				if (url.pathname === "/acp/login/cancel") {
+					this.acpSignIns.stop(id);
+					return send(200, { ok: true });
+				}
+				if (url.pathname === "/acp/login/code") {
+					if (typeof body.code !== "string" || !body.code.trim() || body.code.length > 4000 || /[\r\n]/.test(body.code.trim())) throw new HttpError(400, "send the code the sign-in page showed, as one line");
+					if (!this.acpSignIns.code(id, body.code)) throw new HttpError(409, "no sign-in of it waits for a code. Start it again.");
+					return send(200, { ok: true });
+				}
+				const after = async () => {
+					// What runs of it was started before the sign-in: it is asked again, anew.
+					await this.manager.acp.drop(id);
+					await this.manager.reloadModels();
+					const probe = await this.manager.acp.probe(id).catch(() => undefined);
+					await this.manager.reloadModels();
+					if (probe && !probe.signIn) await settleModel(this.cfg, this.manager, this.log, `acp-${id}`);
+				};
+				return send(200, this.acpSignIns.start(this.cfg, id, after, typeof body.method === "string" ? body.method : undefined));
+			}
+			// The owner installs, asks again or removes an ACP program (src/acp-install.ts). No tool reaches these.
+			if (url.pathname === "/acp/add" || url.pathname === "/acp/refresh" || url.pathname === "/acp/remove") {
+				const id = typeof body.id === "string" ? body.id : "";
+				if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(id)) throw new HttpError(400, "send the program's id, as the registry names it");
+				if (url.pathname !== "/acp/remove" && this.acpBusy.has(id)) throw new HttpError(409, `${id} is being installed or asked already. Wait for that to end.`);
+				try {
+					if (url.pathname === "/acp/remove") {
+						acpRemove(this.cfg, id);
+						this.acpSignIns.stop(id);
+						await this.manager.acp.drop(id);
+						await this.manager.reloadModels();
+						return send(200, { ok: true });
+					}
+					const progress = (p: AcpProgress) => this.acpBusy.set(id, p);
+					const entry = url.pathname === "/acp/add" ? await acpInstall(this.cfg, id, { any: body.any === true, scripts: body.scripts === true, progress }) : readAcp(this.cfg.home).harnesses[id];
+					if (!entry) throw new Error(`no ACP program "${id}" is installed`);
+					progress({ step: "ask" });
+					await this.manager.acp.drop(id);
+					await this.manager.reloadModels();
+					const probe = await this.manager.acp.probe(id).catch((e) => ({ models: [], auth: [], signIn: errText(e) }));
+					await this.manager.reloadModels();
+					const chosen = !probe.signIn ? await settleModel(this.cfg, this.manager, this.log, `acp-${id}`) : undefined;
+					return send(200, { name: entry.name, version: entry.version, ...probe, login: `pine acp login ${id}`, ...(chosen ? { chosen } : {}) });
+				} catch (e) {
+					throw new HttpError(400, errText(e));
+				} finally {
+					if (url.pathname !== "/acp/remove") this.acpBusy.delete(id);
+				}
 			}
 			if (url.pathname === "/models/refresh") {
 				// The owner signed in, or added or removed a model server, with the pine command.
@@ -717,6 +791,13 @@ export class HttpServer {
 		const sourceHook = hook ? undefined : this.sources?.hookFor(name);
 		if (!hook && !sourceHook) throw new HttpError(404, "not found");
 		const now = Date.now();
+		if (this.hits.size > 200) {
+			for (const [k, times] of this.hits) {
+				const live = times.filter((t) => now - t < 60_000);
+				if (live.length) this.hits.set(k, live);
+				else this.hits.delete(k);
+			}
+		}
 		const recent = (this.hits.get(name) ?? []).filter((t) => now - t < 60_000);
 		if (recent.length >= 120) throw new HttpError(429, "too many requests");
 		recent.push(now);

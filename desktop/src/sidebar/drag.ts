@@ -76,15 +76,16 @@ export const lineKey = {
 	row: (agent: string, session: string) => `row:${agent}:${session}`,
 	group: (agent: string, name: string) => `group:${agent}:${name}`,
 	box: (agent: string, name: string) => `box:${agent}:${name}`,
+	pin: (agent: string, session: string) => `pin:${agent}:${session}`,
 };
 
 export function useDropLine(key: string): DropLine | undefined {
 	return useSyncExternalStore(watch, () => (typeof aim === "object" && aim.line?.key === key ? aim.line : undefined));
 }
 
-export type Spot = { kind: "main" } | { kind: "row"; session: string; list: string | null; root: boolean } | { kind: "group"; name: string; folded: boolean };
+export type Spot = { kind: "main" } | { kind: "row"; session: string; list: string | null; root: boolean } | { kind: "group"; name: string; folded: boolean } | { kind: "pinned"; session: string };
 
-function between(body: AgentBody, spot: Spot, at: number): { into: string | null; before: OrderItem | null } | undefined {
+function between(body: AgentBody, spot: Exclude<Spot, { kind: "pinned" }>, at: number, whole: boolean): { into: string | null; before: OrderItem | null } | undefined {
 	const shown = shownOrder(body);
 	const after = (list: string | null, item: OrderItem) => {
 		const items = list === null ? shown.layout : (shown.within[list] ?? []).map((session) => ({ session }));
@@ -97,7 +98,11 @@ function between(body: AgentBody, spot: Spot, at: number): { into: string | null
 		const before = after(spot.list, { session: spot.session });
 		return before === undefined ? undefined : { into: spot.list, before };
 	}
-	if (at < 0.25) return { into: null, before: { group: spot.name } };
+	if (whole || at < 0.25) {
+		if (at < (whole ? 0.5 : 0.25)) return { into: null, before: { group: spot.name } };
+		const before = after(null, { group: spot.name });
+		return before === undefined ? undefined : { into: null, before };
+	}
 	if (at <= 0.75) return undefined;
 	if (!spot.folded) return { into: spot.name, before: shown.within[spot.name]?.[0] ? { session: shown.within[spot.name][0] } : null };
 	const before = after(null, { group: spot.name });
@@ -130,8 +135,14 @@ function aimOver(agent: string, spot: Spot, at: number): Aim | "still" | undefin
 	const held = dragging;
 	if (!held || held.some((h) => h.agent !== agent) || (draggingGroup && draggingGroup.agent !== agent)) return undefined;
 	if (!held.length && !draggingGroup) return undefined;
+	if (spot.kind === "pinned") {
+		if (draggingGroup || held.some((h) => !h.pinned)) return undefined;
+		const found = store.pinPlace(agent, held.map((h) => h.session), spot.session, at >= 0.5);
+		if (found === undefined || found === "still") return found;
+		return { agent, ...found, line: { key: lineKey.pin(agent, spot.session), edge: at >= 0.5 ? "bottom" : "top", depth: 1 } };
+	}
 	const body = store.agentBody(agent);
-	const place = between(body, spot, at);
+	const place = between(body, spot, at, Boolean(draggingGroup));
 	if (!place || (draggingGroup && place.into !== null)) return undefined;
 	const shownAt = new Map(bodyRows(body).map((r, i) => [r.c.session, i]));
 	const what: OrderItem[] = draggingGroup ? [{ group: draggingGroup.name }] : [...held].sort((x, y) => (shownAt.get(x.session) ?? 0) - (shownAt.get(y.session) ?? 0)).map((h) => ({ session: h.session }));
@@ -214,7 +225,7 @@ function useTarget(fits: (held: Held[]) => boolean, drop: (held: Held[]) => void
 /**
  * A place of an agent's that conversations are dropped on: one of its groups, or with null its conversations in no
  * group (its line, its own conversation, the rest). What is dropped is a conversation, the selection, or a whole group
- * picked up by its line: its conversations go where they are dropped, and the group stays, empty.
+ * of another agent's picked up by its line: its conversations go where they are dropped, and the group stays, empty.
  *
  * The agent's own conversations change their group there. Another agent's are handed to this agent (after the owner's
  * yes: `Store.moveToAgent`), into that group where it is one.
@@ -222,7 +233,7 @@ function useTarget(fits: (held: Held[]) => boolean, drop: (held: Held[]) => void
 export function useDrop(agent: string, group: string | null) {
 	const here = (h: Held) => h.agent === agent;
 	return useTarget(
-		(held) => held.some((h) => !here(h) || (h.group ?? null) !== group),
+		(held) => draggingGroup?.agent !== agent && held.some((h) => !here(h) || (h.group ?? null) !== group),
 		(held) => {
 			const own = held.filter((h) => here(h) && (h.group ?? null) !== group).map((h) => h.session);
 			const others = held.filter((h) => !here(h));

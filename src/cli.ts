@@ -111,6 +111,15 @@ Agents (the main agent does the same when you ask it: create_agent, update_agent
                                   schedules, servers, skills, routes that wake it, the agent's folder and
                                   private home. --keep-files moves the folder to removed/ instead
 
+Agent Client Protocol (another vendor's agent program as the model, signed in with your plan)
+  pine acp available [--any]      what the ACP Registry offers that pine runs (--any: every program it lists)
+  pine acp add <id> [--any] [--scripts]
+                                  install it into pine's home, checked against the registry
+  pine acp login <id> [--method m]   sign in, the program's own way; the sign-in stays in its home
+  pine acp list                   what is installed, with its models (acp-<id>/<model>)
+  pine acp models <id>            ask it again which models it has
+  pine acp remove <id>            remove it with its sign-in
+
 MCP servers
   pine mcp list                   configured servers, who gets them, and whether they connect
   pine mcp add <name> <https-url> [--agent id] [--description text] [--taints] [--approve always|tainted]
@@ -413,7 +422,7 @@ async function installBrowser(): Promise<number> {
 	return spawnSync(process.execPath, [cli, "install", "chromium"], { stdio: "inherit" }).status ?? 1;
 }
 
-const COMMANDS = new Set(["agent", "agents", "approvals", "approve", "browser-install", "cancel", "check", "chrome", "deny", "dev-model", "emit", "events", "extensions", "help", "init", "kill", "killall", "list", "login", "logout", "manual", "mcp", "mode", "model", "reset", "schedules", "send", "service", "skills", "sources", "start", "state", "status", "storage", "subscribe", "task", "tasks", "tui", "unsubscribe", "update", "version"]);
+const COMMANDS = new Set(["acp", "agent", "agents", "approvals", "approve", "browser-install", "cancel", "check", "chrome", "deny", "dev-model", "emit", "events", "extensions", "help", "init", "kill", "killall", "list", "login", "logout", "manual", "mcp", "mode", "model", "reset", "schedules", "send", "service", "skills", "sources", "start", "state", "status", "storage", "subscribe", "task", "tasks", "tui", "unsubscribe", "update", "version"]);
 
 /** Whether a first argument means a folder to open: something written as a path, or the name of a folder here that is not a command. */
 function folderArgument(word: string | undefined, cwd = process.cwd()): string | undefined {
@@ -537,7 +546,7 @@ async function main(): Promise<void> {
 			process.exitCode = 1;
 			return;
 		}
-		out(`\nReady. Start with: pine${target === defaultHome() ? "" : ` --home ${target}`}\nIt has no model yet: pine login <provider> for a subscription or an API key, or pine model add <name> <address> for a server of your own.${noSandbox ? "\nThe sandbox is not set up (see above): until it is, agents get no shell. pine check says where it stands." : ""}`);
+		out(`\nReady. Start with: pine${target === defaultHome() ? "" : ` --home ${target}`}\nIt has no model yet: pine login <provider> for a subscription or an API key, pine acp add <id> for an agent CLI (Antigravity, Gemini CLI, Claude Code, Codex, OpenCode), or pine model add <name> <address> for a server of your own.${noSandbox ? "\nThe sandbox is not set up (see above): until it is, agents get no shell. pine check says where it stands." : ""}`);
 		return;
 	}
 
@@ -726,6 +735,7 @@ async function main(): Promise<void> {
 		return;
 	}
 
+	if (cmd === "acp") return acpCommand(cfg, rest, flags, out);
 	if (cmd === "mcp") return mcpCommand(cfg, process.argv.slice(process.argv.indexOf("mcp") + 1), out);
 	if (cmd === "agent") return agentCommand(cfg, process.argv.slice(process.argv.indexOf("agent") + 1), out);
 
@@ -847,6 +857,11 @@ async function main(): Promise<void> {
 		out(`http       ${cfg.http ? `${cfg.http.host}:${cfg.http.port}, hooks: ${Object.keys(cfg.http.hooks).join(", ") || "none"}` : "off"}`);
 		out(`global mcp ${Object.keys(cfg.mcp).join(", ") || "none"}`);
 		out(`routes     ${cfg.routes.length}, schedules ${cfg.schedules.length}`);
+		{
+			const { cannotRun, readAcp } = await import("./acp.ts");
+			const acp = Object.entries(readAcp(cfg.home, (p) => out(`  ! ${p}`)).harnesses);
+			if (acp.length) out(`acp        ${acp.map(([id, e]) => `${id} (${e.name}${e.version ? ` ${e.version}` : ""})`).join(", ")}${cannotRun() ? `; cannot run here: ${cannotRun()}` : ""}`);
+		}
 		const { browserReady } = await import("./browser-build.ts");
 		if ((await browserReady()) === false) out("browser    not on this computer in the build this pine drives: the browser tools do not work until you run: pine browser-install");
 		for (const a of Object.values(cfg.agents)) {
@@ -1049,3 +1064,132 @@ main().catch((e) => {
 	console.error(e instanceof ConfigError ? e.message : `pine: ${e instanceof Error ? e.message : e}`);
 	process.exit(1);
 });
+
+/**
+ * How far `pine acp add` is, on one line of stderr that is written over in a terminal, and a line per
+ * step otherwise. Called without a value, it ends the line.
+ */
+function progressLine(): (p?: { step: string; done?: number; total?: number }) => void {
+	const tty = process.stderr.isTTY;
+	let last = "";
+	let open = false;
+	const mb = (n: number) => `${(n / 1e6).toFixed(n < 1e7 ? 1 : 0)} MB`;
+	const words: Record<string, string> = { unpack: "Unpacking", npm: "Installing the npm package", ask: "Starting it and asking for its models" };
+	return (p) => {
+		if (!p) {
+			if (open) process.stderr.write("\n");
+			open = false;
+			return;
+		}
+		const line = p.step === "download" ? `Downloading ${p.done !== undefined ? mb(p.done) : ""}${p.total ? ` of ${mb(p.total)} (${Math.floor(((p.done ?? 0) / p.total) * 100)}%)` : ""}` : `${words[p.step] ?? p.step}…`;
+		if (line === last) return;
+		if (tty) {
+			process.stderr.write(`\r\x1b[2K${line}`);
+			open = true;
+		} else if (p.step !== "download" || !last.startsWith("Downloading")) process.stderr.write(`${p.step === "download" ? "Downloading…" : line}\n`);
+		last = line;
+	};
+}
+
+/** `pine acp`: the owner's hand on ACP programs (src/acp-install.ts). A running daemon is told, and asks the program itself. */
+async function acpCommand(cfg: PineConfig, rest: string[], flags: Record<string, string | boolean>, out: (s: string) => void): Promise<void> {
+	const { AcpHost, limitLine, modelsOf, readAcp } = await import("./acp.ts");
+	const { available, install, login, remove } = await import("./acp-install.ts");
+	const { createLogger } = await import("./util.ts");
+	const sub = rest.shift() ?? "list";
+	const id = rest[0];
+	const need = () => {
+		if (!id) throw new Error(`usage: pine acp ${sub} <id>   (pine acp available lists them)`);
+		return id;
+	};
+	const daemon = async (route: string, body: unknown): Promise<any> => {
+		try {
+			const api = client(cfg);
+			if (!(await fetch(`${api.base}/health`, { signal: AbortSignal.timeout(800) })).ok) return undefined;
+		} catch {
+			return undefined;
+		}
+		return client(cfg).post(route, body);
+	};
+	/** Ask the program what it is: through the daemon where one runs, else here. */
+	const probe = async (which: string) => {
+		const told = await daemon("/acp/refresh", { id: which });
+		if (told) return told;
+		const host = new AcpHost(cfg, createLogger("warn"), () => undefined);
+		try {
+			return await host.probe(which);
+		} finally {
+			await host.stop();
+		}
+	};
+	const say = (which: string, r: { models?: string[]; signIn?: string; chosen?: string }) => {
+		if (r.signIn) out(`It answers, but does not work yet (${r.signIn}). Sign in: pine acp login ${which}`);
+		else {
+			out(`Its models: ${["default", ...(r.models ?? []).filter((m) => m !== "default")].map((m) => `acp-${which}/${m}`).join(", ")}. Choose one for an agent: pine agent update <agent> --model acp-${which}/default`);
+			if (r.chosen) out(`Your agents run on ${r.chosen} now: the model before could not answer.`);
+		}
+	};
+	if (sub === "available") {
+		for (const a of await available(cfg.home, flags.any === true)) out(`${a.id}  ${a.name} ${a.version}${a.vendor ? ` (${a.vendor})` : ""}${a.installed ? `  [installed: ${a.installed}]` : ""}${a.cannot ? `  [cannot: ${a.cannot}]` : ""}${a.description ? `\n    ${a.description}` : ""}`);
+		out("\nThis runs the vendor's own program on your computer, signed in with your account. Your plan's terms decide whether this use is allowed. pine keeps the program in a sandbox and refuses it its own tools: it acts only through pine's.");
+		return;
+	}
+	if (sub === "add") {
+		const which = need();
+		const shown = progressLine();
+		// While a daemon installs it, what it is at is asked of the daemon.
+		const watch = setInterval(() => {
+			Promise.resolve()
+				.then(() => client(cfg).get("/acp"))
+				.then((l: any) => l.progress?.[which] && shown(l.progress[which]))
+				.catch(() => {});
+		}, 500);
+		let told: any;
+		try {
+			told = await daemon("/acp/add", { id: which, any: flags.any === true, scripts: flags.scripts === true });
+		} finally {
+			clearInterval(watch);
+			shown();
+		}
+		if (told) {
+			out(`Installed ${told.name} ${told.version ?? ""}.`);
+			return say(which, told);
+		}
+		const e = await install(cfg, which, { any: flags.any === true, scripts: flags.scripts === true, progress: shown }).finally(() => shown());
+		out(`Installed ${e.name} ${e.version ?? ""}.`);
+		return say(which, await probe(which));
+	}
+	if (sub === "login") {
+		const which = need();
+		await login(cfg, which, out, typeof flags.method === "string" ? flags.method : undefined);
+		return say(which, await probe(which));
+	}
+	if (sub === "models") return say(need(), await probe(need()));
+	if (sub === "remove") {
+		const which = need();
+		if (!(await daemon("/acp/remove", { id: which }))) remove(cfg, which);
+		return out(`Removed ${which}, with its sign-in.`);
+	}
+	if (sub === "list") {
+		const all = Object.entries(readAcp(cfg.home).harnesses);
+		if (!all.length) return out("no ACP programs. pine acp available lists what can be installed; see docs/references/acp.md");
+		// The usage limits are the daemon's: what each program reported while it ran there.
+		const told: any = await (async () => {
+			try {
+				const api = client(cfg);
+				if (!(await fetch(`${api.base}/health`, { signal: AbortSignal.timeout(800) })).ok) return undefined;
+				return await api.get("/acp");
+			} catch {
+				return undefined;
+			}
+		})();
+		for (const [which, e] of all) {
+			out(`${which}  ${e.name}${e.version ? ` ${e.version}` : ""}`);
+			out(`    models: ${modelsOf(e).map((m) => `acp-${which}/${m.id}`).join(", ")}`);
+			const limit = told?.installed?.find((p: any) => p.id === which)?.limit;
+			if (limit) out(`    ${limitLine(limit)}`);
+		}
+		return;
+	}
+	throw new Error("usage: pine acp available|add|login|list|models|remove");
+}

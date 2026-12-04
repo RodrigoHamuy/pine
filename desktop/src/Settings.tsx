@@ -1,7 +1,7 @@
 // Settings: everything about pine that is otherwise a command in a shell or a sentence to the
 // main agent. Each page asks the daemon what there is and tells it what to change; the daemon
 // checks every change as it checks the main agent's, and nothing here writes a file itself.
-import { AudioLinesIcon, BlocksIcon, BookIcon, MonitorSmartphoneIcon, LaptopIcon, ServerIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, CpuIcon, ExternalLinkIcon, FolderIcon, GitBranchIcon, HardDriveIcon, InfoIcon, MessageSquareIcon, PlugIcon, PlusIcon, RotateCwIcon, SearchIcon, SlidersHorizontalIcon, Trash2Icon, TriangleAlertIcon, Undo2Icon, UsersIcon, XIcon, ZapIcon, TerminalSquareIcon } from "lucide-react";
+import { AudioLinesIcon, BlocksIcon, BookIcon, BotIcon, MonitorSmartphoneIcon, LaptopIcon, ServerIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, CpuIcon, ExternalLinkIcon, FolderIcon, GitBranchIcon, HardDriveIcon, InfoIcon, MessageSquareIcon, PlugIcon, PlusIcon, RotateCwIcon, SearchIcon, SlidersHorizontalIcon, Trash2Icon, TriangleAlertIcon, Undo2Icon, UsersIcon, XIcon, ZapIcon, TerminalSquareIcon } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -17,22 +17,24 @@ import { Sidebar as SidebarRoot, SidebarContent, SidebarGroup, SidebarGroupConte
 import { Pulse } from "@/components/pulse";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { Progress, ProgressLabel, ProgressValue } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "cn";
 import { Activity, type ComponentProps, Fragment, type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
-import { type AgentDetail, api, type Decisions, type Extension, type ExtensionProposal, type ModelServer, type Provider, type Route, type Schedule, type Setting, type Skill, type SourceInfo, type SourceType, type Storage as StorageReport, type WebSearch } from "./api.ts";
+import { type AcpAnswer, type AcpAvailable, type AcpProgram, type AgentDetail, api, type Decisions, type Extension, type ExtensionProposal, type ModelServer, type Provider, type Route, type Schedule, type Setting, type Skill, type SourceInfo, type SourceType, type Storage as StorageReport, type WebSearch } from "./api.ts";
 import { bridge } from "./bridge.ts";
 import { AgentFiles, changedFiles, FilesSkeleton, FileTabs, UnsavedBar } from "./AgentFiles.tsx";
 import { Editor } from "./Editor.tsx";
 import { Model, store, type UpdatePhase, useModel, useSignal } from "./model.ts";
 import { SignInRun } from "./sign-in.ts";
+import { AcpPrograms, limitText, progressText, progressValue } from "./acp-programs.ts";
 
 /** What a part follows while what it follows is not there yet. */
 const IDLE = new Model();
 import { ago, commaList, errText, MODES, newApp, plural, REASONING, sameList, SCROLLS, short, SUBAGENT_WAITS, tilde } from "./text.ts";
 import type { DialogRootActions } from "@base-ui/react/dialog";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
-import { CodeBlock, CodeBlockContent } from "@/components/ui/code-block";
+import { CodeBlock, CodeBlockActions, CodeBlockContent, CodeBlockCopyButton, CodeBlockHeader, CodeBlockTitle } from "@/components/ui/code-block";
 import { ScrollContent } from "@/components/scroll-content";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -960,7 +962,7 @@ function Agents() {
 	const s = useModel(store);
 	// Which agent's page is open is the app's to say: the side bar and an agent's card open one too.
 	const open = s.settingsAgent;
-	const setOpen = (id?: string) => ((s.settingsAgent = id), s.touch());
+	const setOpen = (id?: string) => s.setSettingsPlace(s.section, id);
 	// The dialog that makes one is the app's (App.tsx), the same one the side bar's agent picker opens.
 	const setAdding = (on: boolean) => ((s.newAgent = on), s.touch());
 	if (open && s.agents.some((a) => a.id === open)) return <AgentPage id={open} back={() => setOpen(undefined)} />;
@@ -1491,8 +1493,273 @@ function Models() {
 				)}
 			</Section>
 			<FieldSeparator />
+			<AcpSection />
+			<FieldSeparator />
 			<DecisionModels servers={(servers.data ?? []).map((x) => x.name)} />
 		</Page>
+	);
+}
+
+// ---- Agent Client Protocol --------------------------------------------------------------------------
+
+/** Where pine runs, said for a command the owner types there. */
+function wherePineRuns(s: { remote?: string; local: boolean; platform: string }): string {
+	return s.remote ? `on ${s.remote}, where pine runs` : s.local ? `on this ${computerWord(s.platform)}` : "on the computer pine runs on";
+}
+
+/** A program that is installed: its models, whether it runs, who uses it; asked again, or removed when nothing uses it. */
+function AcpProgramRow({ p, acp }: { p: AcpProgram; acp: AcpPrograms }) {
+	const answer = acp.answers.get(p.id);
+	const busy = acp.busy?.id === p.id ? acp.busy.step : undefined;
+	const inUse = p.users.length > 0;
+	return (
+		<SettingsItem
+			data-acp={p.id}
+			data-state={p.running ? "running" : "stopped"}
+			title={<>
+					{p.name}
+					{p.version ? <Badge variant="secondary">{p.version}</Badge> : null}
+					{p.running ? <Badge>running</Badge> : null}
+				</>}
+			description={[
+				`Models: ${p.models.map((m) => m.slice(`acp-${p.id}/`.length)).join(", ")}`,
+				...(p.limit ? [limitText(p.limit)] : []),
+				...(inUse ? [`Used by ${p.users.join(", ")}. To remove it, choose another model there first.`] : []),
+			]}
+			actions={<>
+				<Button variant="outline" size="sm" data-action="sign-in" disabled={Boolean(acp.busy || acp.signing)} onClick={() => void acp.signIn(p.id)}>Sign in</Button>
+				<Button variant="outline" size="sm" data-action="ask-again" disabled={Boolean(acp.busy)} onClick={() => void acp.refresh(p.id)}>
+					{busy === "refresh" ? <><Spinner data-icon="inline-start" />Asking</> : "Ask for models again"}
+				</Button>
+				<AlertDialog>
+					<AlertDialogTrigger render={<Button variant="ghost" size="sm" data-action="remove" disabled={inUse || Boolean(acp.busy)} />}>{busy === "remove" ? <><Spinner data-icon="inline-start" />Removing</> : "Remove"}</AlertDialogTrigger>
+					<AlertDialogContent>
+						<AlertDialogHeader>
+							<AlertDialogTitle>Remove {p.name}?</AlertDialogTitle>
+							<AlertDialogDescription>Its program and its sign-in are deleted from pine's home. You can install it again later.</AlertDialogDescription>
+						</AlertDialogHeader>
+						<AlertDialogFooter>
+							<AlertDialogCancel>Cancel</AlertDialogCancel>
+							<AlertDialogPrimitive.Close render={<AlertDialogAction variant="destructive" />} onClick={() => void acp.remove(p.id)}>Remove</AlertDialogPrimitive.Close>
+						</AlertDialogFooter>
+					</AlertDialogContent>
+				</AlertDialog>
+			</>}
+		>
+			{answer ? <AcpAnswerNote answer={answer} acp={acp} id={p.id} /> : null}
+		</SettingsItem>
+	);
+}
+
+/** What a program said when it was installed or asked again that the owner has to act on: that it needs a sign-in. */
+function AcpAnswerNote({ answer, acp, id }: { answer: AcpAnswer; acp: AcpPrograms; id: string }) {
+	if (!answer.signIn) return null;
+	return (
+		<Alert data-acp-answer="sign-in">
+			<InfoIcon />
+			<AlertTitle>{answer.name} needs a sign-in</AlertTitle>
+			<AlertDescription className="flex flex-col items-start gap-2">
+				<span className="wrap-anywhere">It said: {answer.signIn}</span>
+				<Button size="sm" disabled={Boolean(acp.signing)} onClick={() => void acp.signIn(id)}>Sign in</Button>
+			</AlertDescription>
+		</Alert>
+	);
+}
+
+/**
+ * The program's own sign-in, which pine runs: the page to open in the browser, and the code that page may
+ * show, pasted back here. Closing it stops the sign-in. Done closes it with a notice (`AcpPrograms.signIn`).
+ */
+function AcpSignInDialog({ acp }: { acp: AcpPrograms }) {
+	useModel(acp);
+	const st = useModel(store);
+	const [code, setCode] = useState("");
+	const field = useId();
+	const s = acp.signing;
+	if (!s) return null;
+	const prog = acp.list?.installed.find((p) => p.id === s.id);
+	const name = prog?.name ?? s.id;
+	const cmd = prog?.login ?? `pine acp login ${s.id}`;
+	const send = async () => {
+		if (await acp.sendCode(code)) setCode("");
+	};
+	const host = s.url ? new URL(s.url).host : undefined;
+	return (
+		<Dialog open onOpenChange={(open) => open || void acp.cancelSignIn()}>
+			<DialogContent showCloseButton={false} className="sm:max-w-lg" data-acp-sign-in={s.id}>
+				<DialogHeader>
+					<DialogTitle>Sign in to {name}</DialogTitle>
+					<DialogDescription>
+						{s.step === "terminal"
+							? `${name} signs in interactively in a terminal. Run this command ${wherePineRuns(st)}, then ask for models again.`
+							: `Sign in with your account in your browser. The sign-in stays with ${name}, in pine's home.`}
+					</DialogDescription>
+				</DialogHeader>
+				<FieldGroup className="select-text">
+					{s.step === "terminal" ? (
+						<CodeBlock size="sm">
+							<CodeBlockHeader>
+								<CodeBlockTitle>Terminal</CodeBlockTitle>
+								<CodeBlockActions>
+									<CodeBlockCopyButton value={cmd} />
+								</CodeBlockActions>
+							</CodeBlockHeader>
+							<CodeBlockContent wrap>{cmd}</CodeBlockContent>
+						</CodeBlock>
+					) : null}
+					{s.step === "failed" ? <Failed error={`The sign-in did not work: ${s.error ?? "it ended"}`} /> : null}
+					{s.step !== "failed" && s.step !== "terminal" && s.url ? (
+						<ItemGroup>
+							<SettingsItem title="Open the sign-in page" description={<span className="font-mono wrap-anywhere">{host}</span>} actions={<Button variant={s.asks ? "outline" : "default"} size="sm" data-action="open-sign-in" onClick={() => void bridge.open(s.url!)}><ExternalLinkIcon data-icon="inline-start" />Open</Button>} />
+						</ItemGroup>
+					) : null}
+					{s.step === "waiting" && s.asks ? (
+						<Field>
+							<FieldLabel htmlFor={`${field}-code`}>Code</FieldLabel>
+							<InputGroup>
+								<InputGroupInput id={`${field}-code`} autoFocus className="font-mono" autoComplete="off" spellCheck={false} value={code} onChange={(e) => setCode(e.target.value)} onKeyDown={(e) => e.key === "Enter" && code.trim() && void send()} />
+								<InputGroupAddon align="inline-end">
+									<InputGroupButton variant="default" data-action="send-code" disabled={!code.trim()} onClick={() => void send()}>Continue</InputGroupButton>
+								</InputGroupAddon>
+							</InputGroup>
+							<FieldDescription>When you have signed in, the page shows a code. Paste it here.</FieldDescription>
+						</Field>
+					) : s.step !== "failed" && s.step !== "terminal" ? (
+						<div className="flex items-center gap-2 text-muted-foreground"><Pulse label="Loading" /> {s.url ? "Waiting for you to sign in in the browser…" : "Starting…"}</div>
+					) : null}
+				</FieldGroup>
+				<DialogFooter>
+					{s.step === "terminal" ? <Button onClick={() => void acp.cancelSignIn().then(() => acp.refresh(s.id))}>Ask for models again</Button> : null}
+					{s.step === "failed" ? <Button variant="outline" onClick={() => void acp.signIn(s.id)}>Try again</Button> : null}
+					<Button variant="outline" onClick={() => void acp.cancelSignIn()}>{s.step === "failed" || s.step === "terminal" ? "Close" : "Cancel"}</Button>
+				</DialogFooter>
+			</DialogContent>
+		</Dialog>
+	);
+}
+
+/**
+ * What can be installed, read from the ACP Registry when the owner opened this; then, for the one picked,
+ * what installing it means, and after it is installed what it said.
+ */
+function AcpInstallDialog({ acp, close }: { acp: AcpPrograms; close: () => void }) {
+	useModel(acp);
+	const s = useModel(store);
+	const [picked, setPicked] = useState<AcpAvailable>();
+	const busy = acp.busy?.step === "install";
+	const install = async () => {
+		if (!picked) return;
+		// Done is said in a notice, and a sign-in it needs on its row: there is nothing more to show here.
+		if (await acp.install(picked.id)) close();
+	};
+	const whose = picked ? (picked.vendor ?? picked.name) : "";
+	return (
+		<Dialog open onOpenChange={(open) => open || busy || close()}>
+			<DialogContent showCloseButton={false} className="sm:max-w-xl">
+				{picked ? (
+					<>
+						<DialogHeader>
+							<DialogTitle>Install {picked.name}?</DialogTitle>
+							<DialogDescription>
+								This runs {whose}'s own program {wherePineRuns(s)}. It signs in with your account at {whose}, and your plan's terms decide whether this use is allowed. pine keeps the program in a sandbox and turns its own tools off, so it acts only through pine's tools, which ask you as they do for any agent.
+							</DialogDescription>
+						</DialogHeader>
+						{picked.terms && /^https?:\/\//.test(picked.terms) ? (
+							<ItemGroup className="select-text">
+								<SettingsItem title="Its terms" description={<span className="font-mono">{picked.terms}</span>} actions={<Button variant="outline" size="sm" onClick={() => void bridge.open(picked.terms!)}><ExternalLinkIcon data-icon="inline-start" />Open</Button>} />
+							</ItemGroup>
+						) : null}
+						{busy ? (
+							<Progress data-acp-progress="" value={progressValue(acp.progress)}>
+								<ProgressLabel>{progressText(acp.progress)}</ProgressLabel>
+								{progressValue(acp.progress) === null ? null : <ProgressValue />}
+							</Progress>
+						) : null}
+						<DialogFooter>
+							<Button variant="outline" disabled={busy} onClick={() => setPicked(undefined)}>Back</Button>
+							<Button data-action="install" disabled={busy} onClick={() => void install()}>{busy ? <><Spinner data-icon="inline-start" />Installing</> : "Install"}</Button>
+						</DialogFooter>
+					</>
+				) : (
+					<>
+						<DialogHeader>
+							<DialogTitle>Install a program</DialogTitle>
+							<DialogDescription>Agents of other companies that pine can use as a model, from the ACP Registry. You sign in to each with your own account.</DialogDescription>
+						</DialogHeader>
+						<ScrollArea className="-mx-4 flex max-h-[50vh] min-w-0 wrap-break-word min-h-0 flex-col *:data-[slot=scroll-area-viewport]:scroll-fade">
+							<ScrollContent className="px-4 select-text">
+								{acp.lookError ? (
+									<Failed error={acp.lookError} />
+								) : acp.available && !acp.available.length ? (
+									<NoneYet icon={BotIcon} title="Nothing to install">The ACP Registry lists none of the programs pine knows right now.</NoneYet>
+								) : (
+									<ItemGroup>
+										{acp.available && !acp.looking ? acp.available.map((a) => (
+											<SettingsItem
+												key={a.id}
+												data-acp-available={a.id}
+												title={<>
+														{a.name}
+														<Badge variant="secondary">{a.version}</Badge>
+														{a.installed ? <Badge>installed</Badge> : null}
+													</>}
+												description={[
+													...(a.description ? [a.description] : []),
+													...(a.vendor ? [`By ${a.vendor}.`] : []),
+													...(a.cannot ? [`Cannot be installed here: ${a.cannot}.`] : a.installed && a.installed !== a.version ? [`Version ${a.installed} is installed.`] : []),
+												]}
+												actions={a.cannot ? null : <Button variant="outline" size="sm" disabled={a.installed === a.version || Boolean(acp.busy)} onClick={() => setPicked(a)}>{a.installed && a.installed !== a.version ? "Update" : a.installed ? "Installed" : "Install"}</Button>}
+											/>
+										)) : <SettingsItemsSkeleton count={3} />}
+									</ItemGroup>
+								)}
+							</ScrollContent>
+						</ScrollArea>
+						<DialogFooter>
+							<DialogClose render={<Button variant="outline" />}>Close</DialogClose>
+						</DialogFooter>
+					</>
+				)}
+			</DialogContent>
+		</Dialog>
+	);
+}
+
+/**
+ * Settings › Models › Agent Client Protocol: another company's agent program (Antigravity, Gemini CLI, Claude
+ * Code, Codex, OpenCode) used as the model of a pine agent, signed in with the owner's own plan. What can be installed
+ * is read from the registry on the web, so only when the owner asks.
+ */
+function AcpSection() {
+	const [acp] = useState(() => new AcpPrograms());
+	useModel(acp);
+	useEffect(() => void acp.load(), [acp]);
+	// Leaving the page stops a sign-in that is not done, as closing its dialog does.
+	useEffect(() => () => void acp.cancelSignIn(), [acp]);
+	const [installing, setInstalling] = useState(false);
+	const cannot = acp.list?.cannot;
+	return (
+		<Section
+			title="Agent Client Protocol"
+			data-find="acp"
+			about="Use a coding agent you already pay for, such as Google Antigravity, Gemini CLI, Claude Code or Codex, as the model of a pine agent. It signs in with your own account, and its models are listed with the others."
+			actions={acp.list && !cannot ? (
+				<Button variant="outline" data-action="acp-available" onClick={() => (setInstalling(true), void acp.look())}><PlusIcon data-icon="inline-start" />Install a program…</Button>
+			) : null}
+		>
+			{cannot ? (
+				<Alert data-acp-cannot="">
+					<TriangleAlertIcon />
+					<AlertTitle>These programs cannot run here</AlertTitle>
+					<AlertDescription>The reason: {cannot}.</AlertDescription>
+				</Alert>
+			) : null}
+			<Listed load={acp} list={acp.list?.installed} bars={1} empty={cannot ? null : <NoneYet icon={BotIcon} title="No program installed">Install one, then sign in to it with your account.</NoneYet>}>
+				{(p) => <AcpProgramRow key={p.id} p={p} acp={acp} />}
+			</Listed>
+			{installing ? <AcpInstallDialog acp={acp} close={() => setInstalling(false)} /> : null}
+			<AcpSignInDialog acp={acp} />
+		</Section>
 	);
 }
 
@@ -4015,7 +4282,7 @@ export function Settings() {
 												{sections.map((x) => (
 													<SidebarMenuItem key={x.id} className="flex-none @3xl/settings:flex-initial">
 														{/* While searching, a section with nothing that fits fades, as in the system's settings; a click on one ends the search. */}
-														<SidebarMenuButton data-section={x.id} data-dimmed={(searching && !hits.has(x.id)) || undefined} isActive={!searching && section === x.id} aria-current={!searching && section === x.id ? "page" : undefined} className={cn(searching && !hits.has(x.id) && "opacity-50")} onClick={() => (setQuery(""), (s.section = x.id), (s.settingsAgent = undefined), s.touch())}><x.icon />{x.label}</SidebarMenuButton>
+														<SidebarMenuButton data-section={x.id} data-dimmed={(searching && !hits.has(x.id)) || undefined} isActive={!searching && section === x.id} aria-current={!searching && section === x.id ? "page" : undefined} className={cn(searching && !hits.has(x.id) && "opacity-50")} onClick={() => (setQuery(""), s.setSettingsPlace(x.id, undefined))}><x.icon />{x.label}</SidebarMenuButton>
 													</SidebarMenuItem>
 												))}
 											</SidebarMenu>

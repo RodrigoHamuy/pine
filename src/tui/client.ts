@@ -6,6 +6,8 @@ import type { OrderItem } from "../conversation-order.ts";
 export interface Conversation {
 	session: string;
 	name?: string;
+	topic?: string;
+	branch?: { from: string; at?: number };
 	tasks: number;
 	last: number;
 	pinned: boolean;
@@ -17,7 +19,6 @@ export interface Conversation {
 	worktree?: { branch: string; base: string; path: string; repo: string };
 	/** The group of the agent's conversations it is in, if any. */
 	group?: string;
-	branch?: { from: string; at?: number };
 }
 
 /** An agent's groups of conversations and how its list is sorted. */
@@ -164,6 +165,8 @@ export class Client {
 	post = <T>(url: string, body: unknown = {}) => this.call<T>("POST", url, body);
 
 	agents = () => this.get<AgentInfo[]>("/agents");
+	agentDetail = (agent: string) => this.get<{ id: string; main: boolean; holdings: { conversations: string[] } }>(`/agents/${agent}/detail`);
+	eraseAgent = (agent: string, keepFiles = false) => this.post<{ kept?: string; problem?: string }>(`/agents/${agent}/erase`, { agent, keepFiles });
 	settings = () => this.get<Array<{ key: string; now: string }>>("/settings");
 	status = () => this.get<any>("/status");
 	models = () => this.get<string[]>("/models");

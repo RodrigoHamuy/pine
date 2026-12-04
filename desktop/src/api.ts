@@ -124,6 +124,7 @@ export type SubagentWait = "agent" | "always" | "never";
 export interface Conversation {
 	session: string;
 	name?: string;
+	topic?: string;
 	tasks: number;
 	last: number;
 	pinned: boolean;
@@ -563,6 +564,96 @@ export interface Provider {
 	oauth: boolean;
 }
 
+/** A program of the Agent Client Protocol the owner installed (src/acp.ts): another company's agent, used as a model. */
+export interface AcpProgram {
+	id: string;
+	name: string;
+	version?: string;
+	/** Its models as an agent names them: `acp-<id>/default` first, then the ones it named. */
+	models: string[];
+	/** The ways it signs in, as it named them. */
+	auth: string[];
+	running: boolean;
+	/** Who runs on it: agents, and pine's own model calls ("the judge of goals"). It cannot be removed while there are any. */
+	users: string[];
+	/** The command that signs it in, in a terminal. */
+	login: string;
+	/** Set when the last check said it needs a sign-in before answering. */
+	signIn?: string;
+	/** The usage limit of the account it is signed in with, as it last reported it, until it resets. */
+	limit?: AcpLimit;
+}
+
+/** A usage limit as a program reported it (src/acp.ts `AcpLimit`). */
+export interface AcpLimit {
+	/** "allowed", "allowed_warning" (close to it), "rejected" (used up). */
+	status: string;
+	/** "five_hour", "seven_day", "seven_day_opus" … */
+	type?: string;
+	resetsAt?: number;
+	/** Percent used. */
+	used?: number;
+	at: number;
+}
+
+export interface AcpPrograms {
+	installed: AcpProgram[];
+	/** The ids of the programs pine offers. */
+	offered: string[];
+	/** Why no program can run on this computer. */
+	cannot?: string;
+	/** What an install, or a new question to a program, is at, by the program's id. */
+	progress?: Record<string, AcpProgress>;
+	/** The sign-ins started here, by the program's id, until a while after they ended. */
+	signIn?: Record<string, AcpSignIn>;
+}
+
+/** A sign-in to a program that pine runs: the page to open (https), whether it waits for a code, or a terminal command, how it ended. */
+export interface AcpSignIn {
+	step: "starting" | "waiting" | "terminal" | "done" | "failed";
+	method?: string;
+	url?: string;
+	asks?: boolean;
+	error?: string;
+}
+
+/** How far an install is: its step and, while it downloads, how many bytes of how many (`total` when the server said). */
+export interface AcpProgress {
+	step: "download" | "unpack" | "npm" | "ask";
+	done?: number;
+	total?: number;
+}
+
+/** A program the ACP Registry has, as pine offers it (`GET /acp/available`). */
+export interface AcpAvailable {
+	id: string;
+	name: string;
+	version: string;
+	description?: string;
+	/** Whose program it is ("Google"). */
+	vendor?: string;
+	/** The address of its terms. */
+	terms?: string;
+	/** The version installed now, if any. */
+	installed?: string;
+	/** Why it cannot be installed here. */
+	cannot?: string;
+}
+
+/** What a program said when it was installed or asked again: its models, or that it needs a sign-in. */
+export interface AcpAnswer {
+	name: string;
+	version?: string;
+	/** Its models by their own names (without `acp-<id>/`). */
+	models: string[];
+	auth: string[];
+	/** Set when it answered but needs a sign-in first: what it said. */
+	signIn?: string;
+	login: string;
+	/** The model the agents run on from now on: pine chose it, since the one before could not answer. */
+	chosen?: string;
+}
+
 export interface LoginState {
 	lines: string[];
 	url?: string;
@@ -857,6 +948,16 @@ export const api = {
 	limitModel: (name: string, model: string, limit: number | null) => post<{ name: string; model: string; limit?: number; runs: number }>("/models/servers/limit", { name, model, limit }),
 	removeModelServer: (name: string) => post<{ removed: boolean }>("/models/servers/remove", { name }),
 	providers: () => get<Provider[]>("/models/providers"),
+	/** The programs of the Agent Client Protocol that are installed. */
+	acp: () => get<AcpPrograms>("/acp"),
+	/** What can be installed: read from the ACP Registry on the web, so only when the owner asks. */
+	acpAvailable: () => get<AcpAvailable[]>("/acp/available"),
+	acpInstall: (id: string) => post<AcpAnswer>("/acp/add", { id }),
+	acpRefresh: (id: string) => post<AcpAnswer>("/acp/refresh", { id }),
+	acpRemove: (id: string) => post<{ ok: boolean }>("/acp/remove", { id }),
+	acpLogin: (id: string) => post<AcpSignIn>("/acp/login", { id }),
+	acpLoginCode: (id: string, code: string) => post<{ ok: boolean }>("/acp/login/code", { id, code }),
+	acpLoginCancel: (id: string) => post<{ ok: boolean }>("/acp/login/cancel", { id }),
 	decisions: () => get<Decisions>("/decisions"),
 	addDecision: (body: { name: string; server?: string; url?: string; model?: string; local?: boolean; key?: string }) => post<{ name: string; model: string; where: string; lines: string[] }>("/decisions", body),
 	removeDecision: (name: string) => post<{ removed: boolean }>("/decisions/remove", { name }),
