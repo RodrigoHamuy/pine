@@ -220,6 +220,7 @@ export class HttpServer {
 					return send(200, this.manager.groupList(parts[1]));
 				}
 				if (url.pathname === "/ui/tabs") return send(200, this.manager.uiTabs());
+				if (url.pathname === "/pins") return send(200, { pins: this.manager.pinOrder() });
 				if (parts[0] === "tasks" && parts[2] === "transcript" && parts.length === 3) {
 					const t = this.manager.transcript(Number(parts[1]), q.get("full") === "1");
 					return t ? send(200, t) : send(404, { error: "no such task" });
@@ -542,6 +543,13 @@ export class HttpServer {
 			}
 			// The tabs a UI has open, kept so that it opens with the same ones next time.
 			if (url.pathname === "/ui/tabs") return send(200, (this.manager.saveUiTabs(body.tabs, body.active, body.code, body.notify), { ok: true }));
+			if (url.pathname === "/pins") {
+				try {
+					return send(200, { pins: this.manager.movePins(body.move, body.before ?? null) });
+				} catch (e) {
+					throw new HttpError(400, errText(e));
+				}
+			}
 			if (parts[0] === "agents" && parts[2] === "folder" && parts.length === 3) {
 				if (!this.cfg.agents[parts[1]]) throw new HttpError(404, "no such agent");
 				try {

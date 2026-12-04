@@ -285,7 +285,9 @@ conversations in no group are mixed as you put them, and each group's conversati
 you gave them. A drag or a move while the list is sorted starts from the order shown and replaces the
 one you had saved. A new conversation goes at the top of its list, a new group at the very top. In
 every list pinned conversations stay above the others; a pinned one moves among the pinned, the
-others among the others.
+others among the others. The Pine app's Pinned section is apart from these lists: it has one order
+across agents, the newest pin first, which a drag there changes ([desktop.md](desktop.md), `/pins` in
+[api.md](api.md)).
 
 ## Branching a conversation
 

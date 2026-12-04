@@ -183,7 +183,8 @@ agent): after a restart the side bar is as you left it.
 | None | One list, the newest first |
 
 In every grouping, Pinned sits at the top as a shortcut to pinned conversations for the agents
-shown (never `main`, which is always first in its agent's list); each conversation still stays in its normal place below. Sort by (Last used or Name,
+shown (never `main`, which is always first in its agent's list); each conversation still stays in its normal place below.
+Pinned has an order of its own across agents, the newest pin first, which no grouping or sort changes. Sort by (Last used or Name,
 Descending or Ascending) orders the entire list; grouped by Agent, each agent's main conversation stays first in every sort. Grouped by Agent there is also Custom: each agent's
 own order, which a drag between rows sets (it has one way); an agent with none keeps the order shown
 before. The menu button lights up whenever you've changed from the defaults and shows how many
@@ -262,9 +263,11 @@ a group. The bottom edge of an open group's line is the top of that group, the l
 agent's main conversation the top of the list (nothing goes above it), and the middle of a group's
 line still drops into it. A dragged group goes before or after another group (its upper or lower
 half), never into it; the selection lands as one block, in the order shown. Pinned conversations
-stay above the others, and the line shows where that puts it. Under Pinned, a drag between two pinned
-rows of the same agent, or Move Up and Move Down, puts them in that agent's order; Custom lists
-Pinned agent by agent, each in its own order. The list then sorts by Custom ([agents.md](agents.md#the-order-of-the-list)).
+stay above the others, and the line shows where that puts it. The list then sorts by Custom ([agents.md](agents.md#the-order-of-the-list)).
+
+Under Pinned, in every grouping and sort, a drag between any two pinned rows, whichever agents they
+are of, or Move Up and Move Down, puts them in Pinned's own order, with a line where they land. pine
+keeps that order, so every window shows it; the agents' lists and the sort stay as they were.
 
 **The tab in front.** The side bar follows it: its agent is shown (in place of the one agent
 shown), whatever holds its row is unfolded, the row is highlighted, and the list scrolls to it if

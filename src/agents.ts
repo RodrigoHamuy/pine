@@ -2035,10 +2035,35 @@ export class AgentManager {
 		if (!this.cfg.agents[agentId]) throw new Error(`unknown agent "${agentId}"`);
 		const key = `${agentId}:${session}`;
 		const was = this.pinned();
-		this.kv.set("conversations:pinned", [...was.filter((x) => x !== key), ...(on ? [key] : [])]);
+		this.kv.set("conversations:pinned", on ? (was.includes(key) ? was : [key, ...was]) : was.filter((x) => x !== key));
 		// Every UI that is running follows, whichever hand it was (the owner's in one of them, the main agent's).
 		if (was.includes(key) !== on) this.conversationChanged("pin", agentId, session);
 		return on;
+	}
+
+	pinOrder(): string[] {
+		const seen = new Set<string>();
+		return this.pinned().filter((key) => {
+			const at = key.indexOf(":");
+			const ok = at > 0 && Boolean(this.cfg.agents[key.slice(0, at)]) && key.slice(at + 1) !== "main" && !seen.has(key);
+			seen.add(key);
+			return ok;
+		});
+	}
+
+	movePins(keys: unknown, before: unknown): string[] {
+		const order = this.pinOrder();
+		if (!Array.isArray(keys) || !keys.length || keys.some((k) => typeof k !== "string" || !order.includes(k))) throw new Error('move: the pinned conversations to move, as "agent:session"');
+		if (before !== null && (typeof before !== "string" || !order.includes(before) || keys.includes(before))) throw new Error('before: the pinned conversation ("agent:session") they go before, or null for the end');
+		const moving = order.filter((k) => keys.includes(k));
+		const rest = order.filter((k) => !keys.includes(k));
+		const at = before === null ? rest.length : rest.indexOf(before);
+		const next = [...rest.slice(0, at), ...moving, ...rest.slice(at)];
+		if (next.join("\n") === order.join("\n")) return order;
+		this.kv.set("conversations:pinned", [...next, ...this.pinned().filter((k) => !next.includes(k))]);
+		const first = moving[0];
+		this.conversationChanged("pin", first.slice(0, first.indexOf(":")), first.slice(first.indexOf(":") + 1));
+		return next;
 	}
 
 	// ---- groups ----------------------------------------------------------------------------------
@@ -2964,7 +2989,7 @@ export class AgentManager {
 		if (bookmarks.length) this.kv.set(`bookmarks:${toAgent}:${to}`, bookmarks);
 		const name = this.nameOf(agentId, from);
 		if (name) this.nameSession(toAgent, to, name);
-		const pinned = this.pinned().includes(`${agentId}:${from}`);
+		const pinAt = this.pinned().indexOf(`${agentId}:${from}`);
 		let gone: Awaited<ReturnType<AgentManager["removeSession"]>>;
 		try {
 			gone = await this.removeSession(agentId, from);
@@ -2973,7 +2998,12 @@ export class AgentManager {
 			await this.removeSession(toAgent, to).catch(() => {});
 			throw e;
 		}
-		if (pinned) this.pinSession(toAgent, to, true);
+		if (pinAt >= 0) {
+			const pins = this.pinned().filter((x) => x !== `${toAgent}:${to}`);
+			pins.splice(Math.min(pinAt, pins.length), 0, `${toAgent}:${to}`);
+			this.kv.set("conversations:pinned", pins);
+			this.conversationChanged("pin", toAgent, to);
+		}
 		this.log.info(`the conversation ${from} of ${agentId} was moved to ${toAgent} as ${to}${outside ? " (it holds outside content)" : ""}`);
 		return { agent: toAgent, session: to, tasks: ids.size, outside, unsubscribed: gone.unsubscribed, sources: gone.sources, servers: gone.servers };
 	}

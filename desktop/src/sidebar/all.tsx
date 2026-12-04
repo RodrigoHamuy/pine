@@ -130,7 +130,7 @@ function Pinned() {
 	if (!entries.length) return null;
 	return (
 		<LensSection name="pinned" label="Pinned" standing={s.entriesStanding(entries)} {...drop} className={DROP_TARGET}>
-			<EntryRows label="Pinned conversations" entries={entries} inset={1} showAgent={!s.soleAgent()} ordering={s.groupBy("all") === "agent" && !s.lensView("all").filters.length} />
+			<EntryRows label="Pinned conversations" entries={entries} inset={1} showAgent={!s.soleAgent()} ordering />
 		</LensSection>
 	);
 }

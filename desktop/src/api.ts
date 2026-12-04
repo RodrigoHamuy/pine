@@ -765,6 +765,8 @@ export const api = {
 	removeSession: (agent: string, session: string) => post<{ removed: boolean; unsubscribed: string[]; sources: string[]; servers: string[] }>(`${a(agent)}/remove`, { session }),
 	renameSession: (agent: string, session: string, to: string) => post<{ session: string; name?: string }>(`${a(agent)}/rename`, { session, to }),
 	pinSession: (agent: string, session: string, pinned: boolean) => post<{ pinned: boolean }>(`${a(agent)}/pin`, { session, pinned }),
+	pins: () => get<{ pins: string[] }>("/pins"),
+	movePins: (move: string[], before: string | null) => post<{ pins: string[] }>("/pins", { move, before }),
 	bookmarks: async (agent: string, session: string): Promise<Bookmark[]> => {
 		try {
 			return await get<Bookmark[]>(`${a(agent)}/bookmarks${s(session)}`);

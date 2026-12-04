@@ -21,7 +21,7 @@ import { computerWord, deviceWord, homeScreenKeeps, httpService, isPaired, machi
 import { applyLook, cleanLook, type ThemeEntry } from "./theme.ts";
 import * as dock from "./dock.ts";
 import { STANDING_WEIGHT, type Standing } from "./standing.ts";
-import { activity, activityFirst, type AgentBody, agentBody, bodyRows, shownOrder, agentOrder, compareBy, DEFAULT_SORT, defaultGroupBy, isSort, type Sort, conversationKey, isPinned, type AutomationLists, type AutomationSection, automationSections, type ConversationSection, conversationSections, dayOf, DEFAULT_LENS, LENSES, type Entry, FILTERS, type Filter, type FolderView, folderView, freshLensViews, GROUP_BY, type GroupBy, groupByOf, inScope, isLens, type Lens, type LensView, mostStanding, passes, projectKey, toggledIn, viewKey, viewKeyAgent, viewKeyLens, WOKE_SHOWN, wokeTargets, woken } from "./lenses.ts";
+import { activity, activityFirst, type AgentBody, agentBody, shownOrder, agentOrder, compareBy, DEFAULT_SORT, defaultGroupBy, isSort, type Sort, conversationKey, isPinned, type AutomationLists, type AutomationSection, automationSections, type ConversationSection, conversationSections, dayOf, DEFAULT_LENS, LENSES, type Entry, FILTERS, type Filter, type FolderView, folderView, freshLensViews, GROUP_BY, type GroupBy, groupByOf, inScope, isLens, type Lens, type LensView, mostStanding, passes, projectKey, toggledIn, viewKey, viewKeyAgent, viewKeyLens, WOKE_SHOWN, wokeTargets, woken } from "./lenses.ts";
 
 /** The reasoning levels, each with what it means for the answer. */
 export const REASONING_ABOUT: Record<string, string> = { off: "answers at once", minimal: "a moment of thought", low: "thinks briefly", medium: "thinks it through", high: "thinks long", xhigh: "thinks very long", max: "as long as the model can" };
@@ -546,6 +546,7 @@ export class Store extends Model {
 	sessionModes = new Map<string, string>();
 	bypassWhenTainted = false;
 	pins = new Set<string>();
+	pinOrder: string[] = [];
 
 	/** The page the settings tab shows, and the agent whose page is open there. */
 	section = "general";
@@ -928,6 +929,7 @@ export class Store extends Model {
 			this.scrolls.set(next, value);
 		}
 		for (const set of [this.pins, this.folded]) for (const key of [...set]) if (moved(key) !== key) set.delete(key), set.add(moved(key));
+		this.pinOrder = this.pinOrder.map(moved);
 		if (typeof bridge.windowLayout !== "function") localStorage.setItem("pine.folded", JSON.stringify([...this.folded]));
 		if (this.settingsAgent === from) this.settingsAgent = to;
 		// Renamed here first, so that the side bar finds the agent it shows under its new name before the daemon's list comes.
@@ -1279,6 +1281,7 @@ export class Store extends Model {
 		this.taints = new Map();
 		this.sessionModes = new Map();
 		this.pins = new Set();
+		this.pinOrder = [];
 		this.busy = new Map();
 		this.ended = new Map();
 		// A wait for the end of the work was for that pine's work: the next one's would install in the middle of it.
@@ -2080,45 +2083,55 @@ export class Store extends Model {
 		await this.refreshConversations(agent);
 	}
 
-	private pinnedIn(agent: string, a: Arrangement): string[] {
-		const pinned = new Set(this.agentRows(agent).filter(isPinned).map((c) => c.session));
-		return a.layout.flatMap((x) => ("session" in x ? [x.session] : (a.within[x.group] ?? []))).filter((s) => pinned.has(s));
+	private setPinned(key: string, on: boolean): void {
+		if (on) this.pins.add(key);
+		else this.pins.delete(key);
+		this.pinOrder = on ? (this.pinOrder.includes(key) ? this.pinOrder : [key, ...this.pinOrder]) : this.pinOrder.filter((k) => k !== key);
 	}
 
-	pinPlace(agent: string, sessions: string[], target: string, below: boolean): { what: OrderItem[]; into: string | null; before: OrderItem | null } | "still" | undefined {
-		if (sessions.includes(target)) return "still";
-		const shown = shownOrder(this.agentBody(agent));
-		const listOf = (s: string) => (shown.layout.some((x) => sameItem(x, { session: s })) ? null : Object.keys(shown.within).find((g) => shown.within[g].includes(s)));
-		const lists = sessions.map(listOf);
-		const into = lists[0];
-		const there = listOf(target);
-		if (into === undefined || there === undefined || lists.some((l) => l !== into) || (there !== into && into !== null)) return undefined;
-		const items: OrderItem[] = into === null ? shown.layout : (shown.within[into] ?? []).map((session) => ({ session }));
-		const mark: OrderItem = there === into ? { session: target } : { group: there as string };
-		const order = this.pinnedIn(agent, shown);
-		const what = [...sessions].sort((x, y) => order.indexOf(x) - order.indexOf(y)).map((session) => ({ session }));
-		let at = items.findIndex((x) => sameItem(x, mark)) + (below ? 1 : 0);
-		while (at < items.length && what.some((w) => sameItem(w, items[at]))) at++;
-		const before = items[at] ?? null;
-		const next = this.orderAfter(agent, what, into, before);
-		if (!next) return "still";
-		const seq = this.pinnedIn(agent, next);
-		const ends = what.map((w) => (w as { session: string }).session);
-		const lands = below ? seq[seq.indexOf(target) + 1] === ends[0] : seq[seq.indexOf(target) - 1] === ends.at(-1);
-		return lands ? { what, into, before } : undefined;
+	private pinsInOrder(): string[] {
+		const pinned = [...this.pins].filter((k) => !k.endsWith(":main"));
+		const known = this.pinOrder.filter((k) => this.pins.has(k));
+		return [...pinned.filter((k) => !known.includes(k)), ...known];
 	}
 
-	pinStepOf(agent: string, session: string, by: -1 | 1): { what: OrderItem[]; into: string | null; before: OrderItem | null } | undefined {
-		const order = this.pinnedIn(agent, shownOrder(this.agentBody(agent)));
-		const at = order.indexOf(session);
-		const next = at < 0 ? undefined : order[at + by];
-		const place = next === undefined ? undefined : this.pinPlace(agent, [session], next, by > 0);
+	pinPlace(keys: string[], target: string, below: boolean): { keys: string[]; before: string | null } | "still" | undefined {
+		if (keys.includes(target)) return "still";
+		const order = this.pinsInOrder();
+		if (keys.some((k) => !order.includes(k))) return undefined;
+		const moving = order.filter((k) => keys.includes(k));
+		const rest = order.filter((k) => !keys.includes(k));
+		const at = rest.indexOf(target);
+		if (at < 0) return undefined;
+		const cut = below ? at + 1 : at;
+		const next = [...rest.slice(0, cut), ...moving, ...rest.slice(cut)];
+		return next.join("\n") === order.join("\n") ? "still" : { keys: moving, before: rest[cut] ?? null };
+	}
+
+	pinStepOf(agent: string, session: string, by: -1 | 1): { keys: string[]; before: string | null } | undefined {
+		const shown = this.pinnedEntries().map((e) => conversationKey(e.agent, e.c.session));
+		const key = conversationKey(agent, session);
+		const at = shown.indexOf(key);
+		const next = at < 0 ? undefined : shown[at + by];
+		const place = next === undefined ? undefined : this.pinPlace([key], next, by > 0);
 		return typeof place === "object" ? place : undefined;
 	}
 
 	async pinStep(agent: string, session: string, by: -1 | 1): Promise<void> {
 		const place = this.pinStepOf(agent, session, by);
-		if (place) await this.reorder(agent, place.what, place.into, place.before);
+		if (place) await this.movePins(place.keys, place.before);
+	}
+
+	async movePins(keys: string[], before: string | null): Promise<void> {
+		const rest = this.pinsInOrder().filter((k) => !keys.includes(k));
+		const at = before === null ? rest.length : rest.indexOf(before);
+		if (at < 0) return;
+		this.pinOrder = [...rest.slice(0, at), ...keys, ...rest.slice(at)];
+		this.touch();
+		const answer = await this.attempt(() => api.movePins(keys, before));
+		if (answer) this.pinOrder = answer.pins;
+		else await this.refreshConversations();
+		this.touch();
 	}
 
 	stepOf(agent: string, item: OrderItem, list: string | null, by: -1 | 1): { before: OrderItem | null } | undefined {
@@ -2143,7 +2156,7 @@ export class Store extends Model {
 	}
 
 	/**
-	 * The pinned conversations of the agents shown that pass the filters, the newest first: the Pinned section at the
+	 * The pinned conversations of the agents shown that pass the filters, in the owner's order: the Pinned section at the
 	 * top of the Agents lens, the same in every grouping. It is a way to them, not where they are kept: the list below
 	 * is complete, and a pinned conversation is still under its agent, in its folder, on its day. An agent's own
 	 * conversation is always kept and is not one.
@@ -2156,12 +2169,10 @@ export class Store extends Model {
 		for (const e of this.scopedEntries()) add(e.agent, e.c);
 		// A pinned conversation nothing was said in yet is no entry of the lists by time, and is kept here all the same.
 		for (const a of this.scopedAgents()) for (const c of this.conversations.get(a.id) ?? []) add(a.id, c);
-		const kept = [...found.values()].filter((e) => this.passesFilters("all", e.agent, e.c));
-		if (this.sort().by !== "custom") return kept.sort(this.entryOrder());
-		const agents = this.scopedAgents().map((a) => a.id);
-		const places = new Map(agents.flatMap((id) => bodyRows(this.agentBody(id)).map((r, i): [string, number] => [conversationKey(id, r.c.session), i])));
-		const place = (e: Entry) => places.get(conversationKey(e.agent, e.c.session)) ?? Number.MAX_SAFE_INTEGER;
-		return kept.sort((x, y) => agents.indexOf(x.agent) - agents.indexOf(y.agent) || place(x) - place(y));
+		const order = this.pinsInOrder();
+		const place = (e: Entry) => order.indexOf(conversationKey(e.agent, e.c.session));
+		const by = this.entryOrder();
+		return [...found.values()].filter((e) => this.passesFilters("all", e.agent, e.c)).sort((x, y) => place(x) - place(y) || by(x, y));
 	}
 
 	/** What a folder is called in the side bar: the name the owner gave it, else its own. */
@@ -2496,7 +2507,7 @@ export class Store extends Model {
 		await this.openTab(main.id, SETUP, front);
 		const key = `${main.id}:${SETUP}`;
 		if (this.pins.has(key)) return;
-		this.pins.add(key);
+		this.setPinned(key, true);
 		this.touch();
 		await api.pinSession(main.id, SETUP, true).catch(() => {});
 	}
@@ -2912,8 +2923,7 @@ export class Store extends Model {
 	async pinMany(items: Array<{ agent: string; session: string }>, pinned: boolean): Promise<void> {
 		for (const { agent, session } of items) {
 			if (!(await this.attempt(() => api.pinSession(agent, session, pinned)))) continue;
-			if (pinned) this.pins.add(`${agent}:${session}`);
-			else this.pins.delete(`${agent}:${session}`);
+			this.setPinned(conversationKey(agent, session), pinned);
 		}
 		this.touch();
 		for (const agent of new Set(items.map((i) => i.agent))) void this.refreshConversations(agent);
@@ -3915,6 +3925,7 @@ export class Store extends Model {
 
 	async refreshConversations(agent?: string): Promise<void> {
 		const ids = agent ? [agent] : this.agents.map((a) => a.id);
+		const pins = api.pins().catch(() => undefined);
 		await Promise.all(
 			ids.map(async (id) => {
 				const [list, groups] = await Promise.all([api.sessions(id).catch(() => undefined), api.groups(id).catch(() => undefined)]);
@@ -3930,6 +3941,8 @@ export class Store extends Model {
 				}
 			}),
 		);
+		const order = await pins;
+		if (order) this.pinOrder = order.pins;
 		this.touch();
 	}
 
@@ -4342,9 +4355,7 @@ export class Store extends Model {
 	/** Pins or unpins a conversation, from its tab or its row in the side bar: a star on both, and first in its list. */
 	async pin(tab: Tab | { agent: string; session: string }, pinned: boolean): Promise<void> {
 		if (!(await this.attempt(() => api.pinSession(tab.agent, tab.session, pinned)))) return;
-		const key = `${tab.agent}:${tab.session}`;
-		if (pinned) this.pins.add(key);
-		else this.pins.delete(key);
+		this.setPinned(conversationKey(tab.agent, tab.session), pinned);
 		this.touch();
 		void this.refreshConversations(tab.agent);
 	}

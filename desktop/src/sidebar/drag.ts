@@ -1,6 +1,6 @@
 import { type DragEvent as ReactDragEvent, type RefObject, useEffect, useState, useSyncExternalStore } from "react";
 import { type OrderItem, sameItem } from "../../../src/conversation-order.ts";
-import { type AgentBody, bodyRows, shownOrder } from "../lenses.ts";
+import { type AgentBody, bodyRows, conversationKey, shownOrder } from "../lenses.ts";
 import { store } from "../model.ts";
 import { plural } from "../text.ts";
 
@@ -57,11 +57,11 @@ interface Aim {
 	what: OrderItem[];
 	into: string | null;
 	before: OrderItem | null;
+	pins?: { keys: string[]; before: string | null };
 	line?: DropLine;
 }
 
 let aim: Aim | "still" | undefined;
-let aimer: EventTarget | undefined;
 const watchers = new Set<() => void>();
 
 function aimAt(next: Aim | "still" | undefined): void {
@@ -133,14 +133,14 @@ function lineOf(agent: string, body: AgentBody, what: OrderItem[], into: string 
 
 function aimOver(agent: string, spot: Spot, at: number): Aim | "still" | undefined {
 	const held = dragging;
+	if (spot.kind === "pinned") {
+		if (!held?.length || draggingGroup || held.some((h) => !h.pinned)) return undefined;
+		const found = store.pinPlace(held.map((h) => conversationKey(h.agent, h.session)), conversationKey(agent, spot.session), at >= 0.5);
+		if (found === undefined || found === "still") return found;
+		return { agent, what: [], into: null, before: null, pins: found, line: { key: lineKey.pin(agent, spot.session), edge: at >= 0.5 ? "bottom" : "top", depth: 1 } };
+	}
 	if (!held || held.some((h) => h.agent !== agent) || (draggingGroup && draggingGroup.agent !== agent)) return undefined;
 	if (!held.length && !draggingGroup) return undefined;
-	if (spot.kind === "pinned") {
-		if (draggingGroup || held.some((h) => !h.pinned)) return undefined;
-		const found = store.pinPlace(agent, held.map((h) => h.session), spot.session, at >= 0.5);
-		if (found === undefined || found === "still") return found;
-		return { agent, ...found, line: { key: lineKey.pin(agent, spot.session), edge: at >= 0.5 ? "bottom" : "top", depth: 1 } };
-	}
 	const body = store.agentBody(agent);
 	const place = between(body, spot, at, Boolean(draggingGroup));
 	if (!place || (draggingGroup && place.into !== null)) return undefined;
@@ -155,13 +155,25 @@ function aimOver(agent: string, spot: Spot, at: number): Aim | "still" | undefin
 	return { agent, what, into: place.into, before, line: lineOf(agent, body, what, place.into, next) };
 }
 
+function blockOf(agent: string, spot: Spot, el: Element): [Spot, Element[]] {
+	if (spot.kind !== "group" && spot.kind !== "row") return [spot, [el]];
+	const box = el.closest("[data-slot=conversation-group]");
+	if (box && (spot.kind === "group" || spot.list !== null)) return [spot.kind === "group" ? spot : { kind: "group", name: spot.list!, folded: false }, [box]];
+	if (spot.kind === "group") return [spot, [el]];
+	const thread = store.agentBody(agent).items.find((i) => i.kind === "thread" && i.rows[0].c.session === spot.session);
+	const rows = (thread?.rows ?? []).flatMap((r) => el.parentElement?.querySelector(`:scope > [data-session="${CSS.escape(r.c.session)}"]`) ?? []);
+	return [{ ...spot, root: true }, rows.length ? rows : [el]];
+}
+
 export function useReorder(agent: string, spot: Spot | undefined) {
 	if (!spot) return {};
 	return {
+		"data-reorder": "",
 		onDragOver: (e: ReactDragEvent) => {
-			const at = e.currentTarget.getBoundingClientRect();
-			const found = aimOver(agent, spot, at.height ? (e.clientY - at.top) / at.height : 0);
-			aimer = found ? e.currentTarget : undefined;
+			const [aimed, els] = draggingGroup?.agent === agent ? blockOf(agent, spot, e.currentTarget) : [spot, [e.currentTarget]];
+			const top = els[0].getBoundingClientRect().top;
+			const height = els.at(-1)!.getBoundingClientRect().bottom - top;
+			const found = aimOver(agent, aimed, height ? (e.clientY - top) / height : 0);
 			aimAt(found);
 			if (!found) return;
 			e.stopPropagation();
@@ -170,7 +182,8 @@ export function useReorder(agent: string, spot: Spot | undefined) {
 			e.dataTransfer.dropEffect = "move";
 		},
 		onDragLeave: (e: ReactDragEvent) => {
-			if (aimer === e.currentTarget && !e.currentTarget.contains(e.relatedTarget as Node | null)) aimAt(undefined);
+			const to = e.relatedTarget instanceof Element ? e.relatedTarget : null;
+			if (!e.currentTarget.contains(to) && !to?.closest("[data-reorder]")) aimAt(undefined);
 		},
 		onDrop: (e: ReactDragEvent) => {
 			const found = aim;
@@ -178,7 +191,7 @@ export function useReorder(agent: string, spot: Spot | undefined) {
 			e.preventDefault();
 			e.stopPropagation();
 			endDrag();
-			void store.reorder(found.agent, found.what, found.into, found.before);
+			void (found.pins ? store.movePins(found.pins.keys, found.pins.before) : store.reorder(found.agent, found.what, found.into, found.before));
 			store.clearSelection();
 		},
 	};

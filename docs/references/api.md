@@ -47,6 +47,7 @@ errors are `{ "error": "..." }`. `session` names a conversation and defaults to 
 |---|---|
 | `GET /agents/<id>/sessions` | Each conversation's key (`session`) and, when it differs, its `name` as given; messages, last use, pin, tab, folder, removal date, `branch` (`from`, `at`), `worktree`, `group` |
 | `POST /agents/<id>/pin` `{ session, pinned? }` | Pins (keeps) a conversation; `pinned: false` unpins |
+| `GET /pins`, `POST /pins` `{ move, before }` | The pinned conversations of all agents in the order of the app's Pinned section (`pins`, each `"agent:session"`; the newest pin first, never `main`). `move` puts the ones it names before `before`, or with `null` at the end, and is told to every UI that is running |
 | `POST /agents/<id>/rename` `{ session, to }` | Renames a conversation to any text, also while it works. Answers its key (`session`) and `name` |
 | `POST /agents/<id>/remove` `{ session }` | Removes one for good; not `main`, not while it works. A pin, a rename and a removal are told to every UI that is running, so that their tabs follow |
 | `POST /agents/<id>/close` `{ session }` | A UI closed its tab; ends the subscriptions it alone had |
